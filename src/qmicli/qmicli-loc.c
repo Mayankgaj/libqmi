@@ -57,6 +57,7 @@ typedef struct {
     guint           position_report_indication_id;
     guint           nmea_indication_id;
     guint           gnss_sv_info_indication_id;
+    guint           engine_state_indication_id;
     guint           delete_assistance_data_indication_id;
     guint           get_nmea_types_indication_id;
     guint           set_nmea_types_indication_id;
@@ -71,6 +72,7 @@ static Context *ctx;
 static gint     session_id;
 static gboolean start_flag;
 static gint diagnose_secs;
+static gint monitor_secs;
 static gboolean diagnose_stopping;
 static gboolean diagnose_start_pending;
 
@@ -93,6 +95,11 @@ static gboolean noop_flag;
 #define DEFAULT_LOC_TIMEOUT_SECS 30
 
 static GOptionEntry entries[] = {
+    {
+        "loc-monitor", 0, 0, G_OPTION_ARG_INT, &monitor_secs,
+        "Passively monitor GNSS events for specified seconds",
+        "[SECS]"
+    },
     {
         "loc-diagnose", 0, 0, G_OPTION_ARG_INT, &diagnose_secs,
         "Start GNSS tracking and monitor reports for specified seconds",
@@ -244,7 +251,7 @@ qmicli_loc_options_enabled (void)
      *  - Other single-request operations.
      */
     follow_action = !!(follow_position_report_flag + follow_gnss_sv_info_flag + follow_nmea_flag);
-    n_actions = (!!diagnose_secs + start_flag +
+    n_actions = (!!monitor_secs + !!diagnose_secs + start_flag +
                  stop_flag +
                  get_position_report_flag +
                  get_gnss_sv_info_flag +
@@ -257,6 +264,11 @@ qmicli_loc_options_enabled (void)
                  get_engine_lock_flag +
                  !!set_engine_lock_str +
                  noop_flag);
+
+    if (monitor_secs < 0 || monitor_secs > 3600) {
+        g_printerr ("error: invalid monitor duration\n");
+        exit (EXIT_FAILURE);
+    }
 
     if (diagnose_secs < 0 || diagnose_secs > 3600) {
         g_printerr ("error: invalid diagnostic duration\\n");
@@ -285,7 +297,7 @@ qmicli_loc_options_enabled (void)
 
     /* Actions that require receiving QMI indication messages must specify that
      * indications are expected. */
-    if (diagnose_secs ||
+    if (monitor_secs || diagnose_secs ||
         get_position_report_flag ||
         get_gnss_sv_info_flag ||
         follow_action ||
@@ -313,6 +325,11 @@ context_free (Context *context)
 
     if (context->position_report_indication_id)
         g_signal_handler_disconnect (context->client, context->position_report_indication_id);
+
+    if (context->engine_state_indication_id)
+        g_signal_handler_disconnect (
+            context->client,
+            context->engine_state_indication_id);
 
     if (context->gnss_sv_info_indication_id)
         g_signal_handler_disconnect (context->client, context->gnss_sv_info_indication_id);
@@ -433,7 +450,11 @@ gnss_sv_info_received (QmiClientLoc                     *client,
     else
         g_print ("[gnss sv info] Altitude assumed: n/a\n");
 
-    qmi_indication_loc_gnss_sv_info_output_get_list (output, &satellite_infos, NULL);
+    if (!qmi_indication_loc_gnss_sv_info_output_get_list (
+            output, &satellite_infos, NULL))
+        g_print ("SV: satellite list TLV absent\n");
+    else if (!satellite_infos || satellite_infos->len == 0)
+        g_print ("SV: satellite list present but empty\n");
 
     num_satellite_infos = satellite_infos ? satellite_infos->len : 0;
     g_print ("[gnss sv info] %d satellites detected:\n", num_satellite_infos);
@@ -482,8 +503,15 @@ position_report_received (QmiClientLoc                         *client,
 {
     QmiLocSessionStatus status;
 
-    qmi_indication_loc_position_report_output_get_session_status (output, &status, NULL);
-    g_print ("[position report] status: %s\n", qmi_loc_session_status_get_string (status));
+    if (!qmi_indication_loc_position_report_output_get_session_status (
+            output, &status, NULL)) {
+        g_print ("POSITION: session status absent\n");
+        return;
+    }
+
+    g_print ("POSITION: raw_status=%d status=%s\n",
+             (gint) status,
+             qmi_loc_session_status_get_string (status));
 
     if (status == QMI_LOC_SESSION_STATUS_SUCCESS || status == QMI_LOC_SESSION_STATUS_IN_PROGRESS) {
         gdouble auxd;
@@ -701,6 +729,35 @@ position_report_received (QmiClientLoc                         *client,
     defined HAVE_QMI_MESSAGE_LOC_REGISTER_EVENTS
 
 static void
+engine_state_received (
+    QmiClientLoc *client,
+    QmiIndicationLocEngineStateOutput *output)
+{
+    QmiLocEngineState state;
+
+    (void) client;
+
+    if (qmi_indication_loc_engine_state_output_get_engine_state (
+            output, &state, NULL)) {
+        g_print ("ENGINE: raw=%d state=%s\n",
+                 (gint) state,
+                 qmi_loc_engine_state_get_string (state));
+    } else {
+        g_print ("ENGINE: state TLV absent\n");
+    }
+}
+
+static gboolean
+monitor_timeout (gpointer unused)
+{
+    (void) unused;
+    ctx->timeout_id = 0;
+    g_print ("MONITOR: duration completed\n");
+    operation_shutdown (TRUE);
+    return G_SOURCE_REMOVE;
+}
+
+static void
 monitoring_step_ongoing (void)
 {
 #if defined HAVE_QMI_INDICATION_LOC_POSITION_REPORT
@@ -727,11 +784,26 @@ monitoring_step_ongoing (void)
                                                     NULL);
 #endif
 
-    g_assert (ctx->position_report_indication_id ||
+    if (monitor_secs || diagnose_secs)
+        ctx->engine_state_indication_id =
+            g_signal_connect (
+                ctx->client,
+                "engine-state",
+                G_CALLBACK (engine_state_received),
+                NULL);
+
+    g_assert (ctx->engine_state_indication_id ||
+              ctx->position_report_indication_id ||
               ctx->gnss_sv_info_indication_id ||
               ctx->nmea_indication_id);
 
-    if (diagnose_secs)
+    if (monitor_secs) {
+        g_print ("MONITOR: passive monitoring for %d seconds\n",
+                 monitor_secs);
+
+        ctx->timeout_id = g_timeout_add_seconds (
+            monitor_secs, monitor_timeout, NULL);
+    } else if (diagnose_secs)
         diagnose_start ();
 }
 
@@ -803,6 +875,10 @@ monitoring_step_register_events (void)
 
     if (follow_nmea_flag)
         indication_mask |= QMI_LOC_EVENT_REGISTRATION_FLAG_NMEA;
+
+    if (monitor_secs || diagnose_secs)
+        indication_mask |=
+            QMI_LOC_EVENT_REGISTRATION_FLAG_ENGINE_STATE;
 
     g_assert (indication_mask);
 
@@ -1575,7 +1651,7 @@ qmicli_loc_run (QmiDevice    *device,
     ctx->client = g_object_ref (client);
     ctx->cancellable = g_object_ref (cancellable);
 
-    if (diagnose_secs) {
+    if (monitor_secs || diagnose_secs) {
         follow_position_report_flag = TRUE;
         follow_gnss_sv_info_flag = TRUE;
         follow_nmea_flag = TRUE;
