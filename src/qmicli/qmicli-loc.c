@@ -70,6 +70,10 @@ static Context *ctx;
 /* Options */
 static gint     session_id;
 static gboolean start_flag;
+static gint diagnose_secs;
+static gboolean diagnose_stopping;
+static gboolean diagnose_start_pending;
+
 static gboolean stop_flag;
 static gboolean get_position_report_flag;
 static gboolean get_gnss_sv_info_flag;
@@ -89,6 +93,11 @@ static gboolean noop_flag;
 #define DEFAULT_LOC_TIMEOUT_SECS 30
 
 static GOptionEntry entries[] = {
+    {
+        "loc-diagnose", 0, 0, G_OPTION_ARG_INT, &diagnose_secs,
+        "Start GNSS tracking and monitor reports for specified seconds",
+        "[SECS]",
+    },
 #if defined HAVE_QMI_MESSAGE_LOC_START || defined HAVE_QMI_MESSAGE_LOC_STOP
     {
         "loc-session-id", 0, 0, G_OPTION_ARG_INT, &session_id,
@@ -235,7 +244,7 @@ qmicli_loc_options_enabled (void)
      *  - Other single-request operations.
      */
     follow_action = !!(follow_position_report_flag + follow_gnss_sv_info_flag + follow_nmea_flag);
-    n_actions = (start_flag +
+    n_actions = (!!diagnose_secs + start_flag +
                  stop_flag +
                  get_position_report_flag +
                  get_gnss_sv_info_flag +
@@ -248,6 +257,11 @@ qmicli_loc_options_enabled (void)
                  get_engine_lock_flag +
                  !!set_engine_lock_str +
                  noop_flag);
+
+    if (diagnose_secs < 0 || diagnose_secs > 3600) {
+        g_printerr ("error: invalid diagnostic duration\\n");
+        exit (EXIT_FAILURE);
+    }
 
     if (n_actions > 1) {
         g_printerr ("error: too many LOC actions requested\n");
@@ -271,7 +285,8 @@ qmicli_loc_options_enabled (void)
 
     /* Actions that require receiving QMI indication messages must specify that
      * indications are expected. */
-    if (get_position_report_flag ||
+    if (diagnose_secs ||
+        get_position_report_flag ||
         get_gnss_sv_info_flag ||
         follow_action ||
         delete_assistance_data_flag ||
@@ -345,6 +360,9 @@ operation_shutdown (gboolean operation_status)
     defined HAVE_QMI_MESSAGE_LOC_REGISTER_EVENTS
 
 static void monitoring_step_run (void);
+static void diagnose_start (void);
+static void diagnose_stop (void);
+
 
 static gboolean
 monitoring_timed_out (void)
@@ -358,6 +376,12 @@ monitoring_timed_out (void)
 static void
 monitoring_cancelled (GCancellable *cancellable)
 {
+    if (diagnose_secs) {
+        if (!diagnose_start_pending)
+            diagnose_stop ();
+        return;
+    }
+
     /* For GET operations, this is a failure */
     if (get_position_report_flag || get_gnss_sv_info_flag) {
         g_printerr ("error: operation failed: cancelled\n");
@@ -706,6 +730,9 @@ monitoring_step_ongoing (void)
     g_assert (ctx->position_report_indication_id ||
               ctx->gnss_sv_info_indication_id ||
               ctx->nmea_indication_id);
+
+    if (diagnose_secs)
+        diagnose_start ();
 }
 
 static void
@@ -1401,6 +1428,135 @@ start_ready (QmiClientLoc *client,
 
 #endif /* HAVE_QMI_MESSAGE_LOC_START */
 
+
+static void
+diagnose_stop_ready (QmiClientLoc *client,
+                     GAsyncResult *res)
+{
+    QmiMessageLocStopOutput *output;
+    GError *error = NULL;
+    gboolean ok;
+
+    output = qmi_client_loc_stop_finish (client, res, &error);
+    ok = output &&
+         qmi_message_loc_stop_output_get_result (output, &error);
+
+    if (ok)
+        g_print ("DIAG: tracking stopped\n");
+    else
+        g_printerr ("DIAG: stop failed: %s\n",
+                    error ? error->message : "unknown");
+
+    if (output)
+        qmi_message_loc_stop_output_unref (output);
+
+    g_clear_error (&error);
+    operation_shutdown (ok);
+}
+
+static void
+diagnose_stop (void)
+{
+    QmiMessageLocStopInput *input;
+
+    if (diagnose_stopping)
+        return;
+
+    diagnose_stopping = TRUE;
+
+    if (ctx->timeout_id) {
+        g_source_remove (ctx->timeout_id);
+        ctx->timeout_id = 0;
+    }
+
+    g_print ("DIAG: stopping session %u\n", session_id);
+
+    input = qmi_message_loc_stop_input_new ();
+    qmi_message_loc_stop_input_set_session_id (
+        input, (guint8) session_id, NULL);
+
+    qmi_client_loc_stop (
+        ctx->client, input, 10, NULL,
+        (GAsyncReadyCallback) diagnose_stop_ready, NULL);
+
+    qmi_message_loc_stop_input_unref (input);
+}
+
+static gboolean
+diagnose_timeout (gpointer unused)
+{
+    ctx->timeout_id = 0;
+    diagnose_stop ();
+    return G_SOURCE_REMOVE;
+}
+
+static void
+diagnose_start_ready (QmiClientLoc *client,
+                      GAsyncResult *res)
+{
+    QmiMessageLocStartOutput *output;
+    GError *error = NULL;
+    gboolean ok;
+
+    diagnose_start_pending = FALSE;
+
+    output = qmi_client_loc_start_finish (client, res, &error);
+    ok = output &&
+         qmi_message_loc_start_output_get_result (output, &error);
+
+    if (output)
+        qmi_message_loc_start_output_unref (output);
+
+    if (!ok) {
+        g_printerr ("DIAG: start failed: %s\n",
+                    error ? error->message : "unknown");
+        g_clear_error (&error);
+        diagnose_stop ();
+        return;
+    }
+
+    g_print ("DIAG: tracking started, session=%u duration=%d\n",
+             session_id, diagnose_secs);
+
+    if (g_cancellable_is_cancelled (ctx->cancellable)) {
+        diagnose_stop ();
+        return;
+    }
+
+    ctx->timeout_id = g_timeout_add_seconds (
+        diagnose_secs, diagnose_timeout, NULL);
+}
+
+static void
+diagnose_start (void)
+{
+    QmiMessageLocStartInput *input;
+
+    diagnose_start_pending = TRUE;
+
+    input = qmi_message_loc_start_input_new ();
+
+    qmi_message_loc_start_input_set_session_id (
+        input, (guint8) session_id, NULL);
+
+    qmi_message_loc_start_input_set_intermediate_report_state (
+        input, QMI_LOC_INTERMEDIATE_REPORT_STATE_ENABLE, NULL);
+
+    qmi_message_loc_start_input_set_minimum_interval_between_position_reports (
+        input, 1000, NULL);
+
+    qmi_message_loc_start_input_set_fix_recurrence_type (
+        input, QMI_LOC_FIX_RECURRENCE_TYPE_REQUEST_PERIODIC_FIXES, NULL);
+
+    g_print ("DIAG: starting GNSS on persistent client\n");
+
+    qmi_client_loc_start (
+        ctx->client, input, 10, NULL,
+        (GAsyncReadyCallback) diagnose_start_ready, NULL);
+
+    qmi_message_loc_start_input_unref (input);
+}
+
 static gboolean
 noop_cb (gpointer unused)
 {
@@ -1418,6 +1574,16 @@ qmicli_loc_run (QmiDevice    *device,
     ctx->device = g_object_ref (device);
     ctx->client = g_object_ref (client);
     ctx->cancellable = g_object_ref (cancellable);
+
+    if (diagnose_secs) {
+        follow_position_report_flag = TRUE;
+        follow_gnss_sv_info_flag = TRUE;
+        follow_nmea_flag = TRUE;
+
+        ctx->monitoring_step = MONITORING_STEP_FIRST;
+        monitoring_step_run ();
+        return;
+    }
 
 #if defined HAVE_QMI_MESSAGE_LOC_START
     if (start_flag) {
