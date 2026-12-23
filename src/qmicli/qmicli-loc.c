@@ -58,6 +58,9 @@ typedef struct {
     guint           nmea_indication_id;
     guint           gnss_sv_info_indication_id;
     guint           engine_state_indication_id;
+    gulong          raw_indication_id;
+    guint64         raw_measurement_count;
+    guint64         raw_measurement_tlv_count;
     guint           delete_assistance_data_indication_id;
     guint           get_nmea_types_indication_id;
     guint           set_nmea_types_indication_id;
@@ -73,6 +76,9 @@ static gint     session_id;
 static gboolean start_flag;
 static gint diagnose_secs;
 static gint monitor_secs;
+static gboolean raw_measurements_flag;
+#define VIOLET_MEASUREMENT_MASK G_GUINT64_CONSTANT(0x01000000)
+#define VIOLET_MEASUREMENT_IND 0x0086
 static gboolean diagnose_stopping;
 static gboolean diagnose_start_pending;
 
@@ -95,6 +101,8 @@ static gboolean noop_flag;
 #define DEFAULT_LOC_TIMEOUT_SECS 30
 
 static GOptionEntry entries[] = {
+    { "loc-raw-measurements", 0, 0, G_OPTION_ARG_NONE, &raw_measurements_flag,
+      "Capture raw GNSS measurements with loc-monitor", NULL },
     {
         "loc-monitor", 0, 0, G_OPTION_ARG_INT, &monitor_secs,
         "Passively monitor GNSS events for specified seconds",
@@ -265,6 +273,11 @@ qmicli_loc_options_enabled (void)
                  !!set_engine_lock_str +
                  noop_flag);
 
+    if (raw_measurements_flag && monitor_secs <= 0) {
+        g_printerr ("error: --loc-raw-measurements requires --loc-monitor\n");
+        exit (EXIT_FAILURE);
+    }
+
     if (monitor_secs < 0 || monitor_secs > 3600) {
         g_printerr ("error: invalid monitor duration\n");
         exit (EXIT_FAILURE);
@@ -322,6 +335,13 @@ context_free (Context *context)
 
     if (context->timeout_id)
         g_source_remove (context->timeout_id);
+
+    if (context->raw_indication_id) {
+        g_signal_handler_disconnect (context->device, context->raw_indication_id);
+        g_print ("MEAS_SUMMARY: packets=%" G_GUINT64_FORMAT
+                 " tlvs=%" G_GUINT64_FORMAT "\n",
+                 context->raw_measurement_count, context->raw_measurement_tlv_count);
+    }
 
     if (context->position_report_indication_id)
         g_signal_handler_disconnect (context->client, context->position_report_indication_id);
@@ -403,6 +423,11 @@ monitoring_cancelled (GCancellable *cancellable)
     if (get_position_report_flag || get_gnss_sv_info_flag) {
         g_printerr ("error: operation failed: cancelled\n");
         operation_shutdown (FALSE);
+        return;
+    }
+
+    if (monitor_secs) {
+        operation_shutdown (TRUE);
         return;
     }
 
@@ -860,6 +885,42 @@ register_events_ready (QmiClientLoc *client,
 }
 
 static void
+violet_raw_tlv (guint8 type, const guint8 *value, gsize length, gpointer user_data)
+{
+    Context *context = user_data;
+    GString *hex = g_string_sized_new (length * 2 + 1);
+    gsize i;
+
+    context->raw_measurement_tlv_count++;
+    for (i = 0; i < length; i++)
+        g_string_append_printf (hex, "%02x", (guint) value[i]);
+    g_print ("MEAS_TLV: packet=%" G_GUINT64_FORMAT
+             " type=0x%02x len=%" G_GSIZE_FORMAT " hex=%s\n",
+             context->raw_measurement_count, (guint) type, length, hex->str);
+    g_string_free (hex, TRUE);
+}
+
+static void
+violet_raw_indication (QmiDevice *device, QmiMessage *message, gpointer user_data)
+{
+    Context *context = user_data;
+
+    (void) device;
+    if (!qmi_message_is_indication (message) ||
+        qmi_message_get_service (message) != QMI_SERVICE_LOC ||
+        qmi_message_get_message_id (message) != VIOLET_MEASUREMENT_IND)
+        return;
+
+    context->raw_measurement_count++;
+    g_print ("MEAS_RAW: packet=%" G_GUINT64_FORMAT
+             " monotonic_us=%" G_GINT64_FORMAT " cid=%u msg=0x%04x\n",
+             context->raw_measurement_count, g_get_monotonic_time (),
+             (guint) qmi_message_get_client_id (message),
+             (guint) qmi_message_get_message_id (message));
+    qmi_message_foreach_raw_tlv (message, violet_raw_tlv, context);
+}
+
+static void
 monitoring_step_register_events (void)
 {
     QmiMessageLocRegisterEventsInput *re_input;
@@ -880,6 +941,14 @@ monitoring_step_register_events (void)
         indication_mask |=
             QMI_LOC_EVENT_REGISTRATION_FLAG_ENGINE_STATE;
 
+    if (raw_measurements_flag) {
+        indication_mask |= (QmiLocEventRegistrationFlag) VIOLET_MEASUREMENT_MASK;
+        ctx->raw_indication_id = g_signal_connect (
+            ctx->device, QMI_DEVICE_SIGNAL_INDICATION,
+            G_CALLBACK (violet_raw_indication), ctx);
+    }
+    g_print ("MONITOR: requested event mask=0x%" G_GINT64_MODIFIER "x\n",
+             (guint64) indication_mask);
     g_assert (indication_mask);
 
     re_input = qmi_message_loc_register_events_input_new ();
