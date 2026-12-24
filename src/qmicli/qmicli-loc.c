@@ -57,6 +57,10 @@ typedef struct {
     gboolean        xtra_response_ok;
     gboolean        xtra_indication_seen;
     gboolean        xtra_indication_ok;
+    gchar          *xtra_data;
+    gsize           xtra_size;
+    guint16         xtra_part;
+    guint16         xtra_total_parts;
     MonitoringStep  monitoring_step;
     guint           position_report_indication_id;
     guint           nmea_indication_id;
@@ -81,6 +85,9 @@ static gboolean start_flag;
 static gint diagnose_secs;
 static gint monitor_secs;
 static gboolean raw_measurements_flag;
+static gboolean assistance_requests_flag;
+
+#define VIOLET_ASSISTANCE_MASK G_GUINT64_CONSTANT(0x70)
 #define VIOLET_MEASUREMENT_MASK G_GUINT64_CONSTANT(0x01000000)
 #define VIOLET_MEASUREMENT_IND 0x0086
 static gboolean diagnose_stopping;
@@ -101,11 +108,27 @@ static gchar   *set_operation_mode_str;
 static gboolean get_engine_lock_flag;
 static gchar   *set_engine_lock_str;
 static gboolean get_xtra_validity_flag;
+static gboolean get_xtra_source_flag;
+static gchar *inject_utc_str;
+static gchar *inject_xtra_file;
 static gboolean noop_flag;
 
 #define DEFAULT_LOC_TIMEOUT_SECS 30
 
 static GOptionEntry entries[] = {
+    { "loc-assistance-requests", 0, 0,
+      G_OPTION_ARG_NONE, &assistance_requests_flag,
+      "Monitor modem assistance requests", NULL },
+    { "loc-get-xtra-source", 0, 0,
+      G_OPTION_ARG_NONE, &get_xtra_source_flag,
+      "Query modem XTRA source and size limits", NULL },
+    { "loc-inject-utc-time", 0, 0,
+      G_OPTION_ARG_STRING, &inject_utc_str,
+      "Inject system UTC with explicit uncertainty in milliseconds",
+      "UNCERTAINTY_MS" },
+    { "loc-inject-xtra-file", 0, 0,
+      G_OPTION_ARG_FILENAME, &inject_xtra_file,
+      "Inject XTRA file with multipart acknowledgment", "FILE" },
     { "loc-get-xtra-validity", 0, 0,
       G_OPTION_ARG_NONE, &get_xtra_validity_flag,
       "Query predicted orbit data validity", NULL },
@@ -279,8 +302,16 @@ qmicli_loc_options_enabled (void)
                  !!set_operation_mode_str +
                  get_engine_lock_flag +
                  !!set_engine_lock_str +
+                 get_xtra_source_flag +
+                 !!inject_utc_str +
+                 !!inject_xtra_file +
                  get_xtra_validity_flag +
                  noop_flag);
+
+    if (assistance_requests_flag && monitor_secs <= 0) {
+        g_printerr ("error: assistance monitoring requires loc-monitor\\n");
+        exit (EXIT_FAILURE);
+    }
 
     if (raw_measurements_flag && monitor_secs <= 0) {
         g_printerr ("error: --loc-raw-measurements requires --loc-monitor\n");
@@ -319,7 +350,9 @@ qmicli_loc_options_enabled (void)
 
     /* Actions that require receiving QMI indication messages must specify that
      * indications are expected. */
-    if (get_xtra_validity_flag ||
+    if (get_xtra_source_flag ||
+        inject_utc_str || inject_xtra_file ||
+        get_xtra_validity_flag ||
         monitor_secs || diagnose_secs ||
         get_position_report_flag ||
         get_gnss_sv_info_flag ||
@@ -345,6 +378,8 @@ context_free (Context *context)
 
     if (context->timeout_id)
         g_source_remove (context->timeout_id);
+
+    g_free (context->xtra_data);
 
     if (context->xtra_validity_indication_id)
         g_signal_handler_disconnect (
@@ -987,9 +1022,29 @@ violet_raw_indication (QmiDevice *device, QmiMessage *message, gpointer user_dat
     Context *context = user_data;
 
     (void) device;
+    guint16 msg_id;
+
     if (!qmi_message_is_indication (message) ||
         qmi_message_get_service (message) != QMI_SERVICE_LOC ||
-        qmi_message_get_message_id (message) != VIOLET_MEASUREMENT_IND)
+        qmi_message_get_client_id (message) !=
+            qmi_client_get_cid (QMI_CLIENT (context->client)))
+        return;
+
+    msg_id = qmi_message_get_message_id (message);
+
+    if (assistance_requests_flag &&
+        (msg_id == 0x0028 ||
+         msg_id == 0x0029 ||
+         msg_id == 0x002a)) {
+        g_print ("ASSISTANCE_REQUEST: type=%s msg=0x%04x\\n",
+                 msg_id == 0x0028 ? "UTC_TIME" :
+                 msg_id == 0x0029 ? "XTRA" : "POSITION",
+                 msg_id);
+        return;
+    }
+
+    if (!raw_measurements_flag ||
+        msg_id != VIOLET_MEASUREMENT_IND)
         return;
 
     context->raw_measurement_count++;
@@ -1022,8 +1077,15 @@ monitoring_step_register_events (void)
         indication_mask |=
             QMI_LOC_EVENT_REGISTRATION_FLAG_ENGINE_STATE;
 
-    if (raw_measurements_flag) {
-        indication_mask |= (QmiLocEventRegistrationFlag) VIOLET_MEASUREMENT_MASK;
+    if (assistance_requests_flag)
+        indication_mask |=
+            (QmiLocEventRegistrationFlag) VIOLET_ASSISTANCE_MASK;
+
+    if (raw_measurements_flag)
+        indication_mask |=
+            (QmiLocEventRegistrationFlag) VIOLET_MEASUREMENT_MASK;
+
+    if (raw_measurements_flag || assistance_requests_flag) {
         ctx->raw_indication_id = g_signal_connect (
             ctx->device, QMI_DEVICE_SIGNAL_INDICATION,
             G_CALLBACK (violet_raw_indication), ctx);
@@ -1920,6 +1982,376 @@ violet_xtra_validity_start (void)
         NULL);
 }
 
+
+static void violet_xtra_send_part (void);
+
+static void
+violet_assistance_complete (void)
+{
+    if (!ctx->xtra_response_ok ||
+        !ctx->xtra_indication_seen)
+        return;
+
+    if (ctx->timeout_id) {
+        g_source_remove (ctx->timeout_id);
+        ctx->timeout_id = 0;
+    }
+
+    if (!ctx->xtra_indication_ok) {
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    if (inject_xtra_file &&
+        ctx->xtra_part < ctx->xtra_total_parts) {
+        ctx->xtra_part++;
+        violet_xtra_send_part ();
+        return;
+    }
+
+    g_print ("ASSISTANCE: operation acknowledged\n");
+    operation_shutdown (TRUE);
+}
+
+static void
+violet_assistance_response (gboolean ok, GError *error)
+{
+    if (!ok) {
+        g_printerr ("ASSISTANCE: request failed: %s\n",
+                    error ? error->message : "unknown");
+        g_clear_error (&error);
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    g_clear_error (&error);
+    ctx->xtra_response_ok = TRUE;
+
+    if (!ctx->xtra_indication_seen)
+        ctx->timeout_id = g_timeout_add_seconds (
+            30, violet_xtra_validity_timeout, NULL);
+
+    violet_assistance_complete ();
+}
+
+static void
+violet_source_received (
+    QmiClientLoc *client,
+    QmiIndicationLocGetPredictedOrbitsDataSourceOutput *output,
+    gpointer unused)
+{
+    QmiLocIndicationStatus status;
+    guint32 max_file = 0, max_part = 0;
+    GArray *servers = NULL;
+
+    if (ctx->xtra_indication_seen)
+        return;
+
+    ctx->xtra_indication_seen = TRUE;
+    ctx->xtra_indication_ok =
+        qmi_indication_loc_get_predicted_orbits_data_source_output_get_indication_status (
+            output, &status, NULL) && status == 0;
+
+    if (ctx->xtra_indication_ok) {
+        if (qmi_indication_loc_get_predicted_orbits_data_source_output_get_allowed_sizes (
+                output, &max_file, &max_part, NULL))
+            g_print ("XTRA_SOURCE: max_file=%u max_part=%u\n",
+                     max_file, max_part);
+        else
+            g_print ("XTRA_SOURCE: size limits absent\n");
+
+        if (qmi_indication_loc_get_predicted_orbits_data_source_output_get_server_list (
+                output, &servers, NULL))
+            g_print ("XTRA_SOURCE: server_count=%u\n",
+                     servers->len);
+    }
+
+    g_print ("XTRA_SOURCE: accepted=%u\n",
+             ctx->xtra_indication_ok);
+
+    violet_assistance_complete ();
+}
+
+static void
+violet_source_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res)
+{
+    QmiMessageLocGetPredictedOrbitsDataSourceOutput *out;
+    GError *error = NULL;
+    gboolean ok;
+
+    out = qmi_client_loc_get_predicted_orbits_data_source_finish (
+        client, res, &error);
+
+    ok = out &&
+        qmi_message_loc_get_predicted_orbits_data_source_output_get_result (
+            out, &error);
+
+    if (out)
+        qmi_message_loc_get_predicted_orbits_data_source_output_unref (out);
+
+    violet_assistance_response (ok, error);
+}
+
+static void
+violet_source_start (void)
+{
+    ctx->xtra_validity_indication_id =
+        g_signal_connect (
+            ctx->client,
+            "get-predicted-orbits-data-source",
+            G_CALLBACK (violet_source_received), NULL);
+
+    qmi_client_loc_get_predicted_orbits_data_source (
+        ctx->client, NULL, 10, ctx->cancellable,
+        (GAsyncReadyCallback) violet_source_ready, NULL);
+}
+
+static void
+violet_utc_received (
+    QmiClientLoc *client,
+    QmiIndicationLocInjectUtcTimeOutput *output,
+    gpointer unused)
+{
+    QmiLocIndicationStatus status = (QmiLocIndicationStatus) -1;
+
+    if (ctx->xtra_indication_seen)
+        return;
+
+    ctx->xtra_indication_seen = TRUE;
+    ctx->xtra_indication_ok =
+        qmi_indication_loc_inject_utc_time_output_get_indication_status (
+            output, &status, NULL) && status == 0;
+
+    g_print ("UTC_INJECT: modem_status=%u accepted=%u\n",
+             (guint) status, ctx->xtra_indication_ok);
+
+    violet_assistance_complete ();
+}
+
+static void
+violet_utc_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res)
+{
+    QmiMessageLocInjectUtcTimeOutput *out;
+    GError *error = NULL;
+    gboolean ok;
+
+    out = qmi_client_loc_inject_utc_time_finish (
+        client, res, &error);
+
+    ok = out &&
+        qmi_message_loc_inject_utc_time_output_get_result (
+            out, &error);
+
+    if (out)
+        qmi_message_loc_inject_utc_time_output_unref (out);
+
+    violet_assistance_response (ok, error);
+}
+
+static void
+violet_utc_start (void)
+{
+    QmiMessageLocInjectUtcTimeInput *in;
+    guint64 uncertainty, utc;
+    gchar *end = NULL;
+    GError *error = NULL;
+
+    uncertainty = g_ascii_strtoull (
+        inject_utc_str, &end, 10);
+
+    if (!inject_utc_str[0] ||
+        !g_ascii_isdigit (inject_utc_str[0]) ||
+        !end || *end ||
+        uncertainty == 0 ||
+        uncertainty > G_MAXUINT32) {
+        g_printerr ("UTC_INJECT: invalid uncertainty\n");
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    utc = (guint64) (g_get_real_time () / 1000);
+
+    in = qmi_message_loc_inject_utc_time_input_new ();
+
+    if (!qmi_message_loc_inject_utc_time_input_set_utc_time (
+            in, utc, &error) ||
+        !qmi_message_loc_inject_utc_time_input_set_time_uncertainty (
+            in, (guint32) uncertainty, &error)) {
+        qmi_message_loc_inject_utc_time_input_unref (in);
+        violet_assistance_response (FALSE, error);
+        return;
+    }
+
+    g_print ("UTC_INJECT: utc_ms=%" G_GUINT64_FORMAT
+             " uncertainty_ms=%" G_GUINT64_FORMAT "\n",
+             utc, uncertainty);
+
+    ctx->xtra_validity_indication_id =
+        g_signal_connect (
+            ctx->client, "inject-utc-time",
+            G_CALLBACK (violet_utc_received), NULL);
+
+    qmi_client_loc_inject_utc_time (
+        ctx->client, in, 10, ctx->cancellable,
+        (GAsyncReadyCallback) violet_utc_ready, NULL);
+
+    qmi_message_loc_inject_utc_time_input_unref (in);
+}
+
+static void
+violet_xtra_received (
+    QmiClientLoc *client,
+    QmiIndicationLocInjectXtraDataOutput *output,
+    gpointer unused)
+{
+    QmiLocIndicationStatus status = (QmiLocIndicationStatus) -1;
+    guint16 part = 0;
+    guint64 mask = 0;
+    gboolean has_part;
+
+    if (ctx->xtra_indication_seen)
+        return;
+
+    has_part =
+        qmi_indication_loc_inject_xtra_data_output_get_part_number (
+            output, &part, NULL);
+
+    if (has_part && part != ctx->xtra_part) {
+        g_printerr ("XTRA_INJECT: unexpected part=%u expected=%u\n",
+                    part, ctx->xtra_part);
+        return;
+    }
+
+    ctx->xtra_indication_seen = TRUE;
+    ctx->xtra_indication_ok =
+        qmi_indication_loc_inject_xtra_data_output_get_indication_status (
+            output, &status, NULL) && status == 0;
+
+    g_print ("XTRA_INJECT: part=%u/%u modem_status=%u"
+             " part_number_present=%u accepted=%u\n",
+             ctx->xtra_part, ctx->xtra_total_parts,
+             (guint) status, has_part,
+             ctx->xtra_indication_ok);
+
+    if (qmi_indication_loc_inject_xtra_data_output_get_success_constellation_mask (
+            output, &mask, NULL))
+        g_print ("XTRA_INJECT: constellation_mask=0x%"
+                 G_GINT64_MODIFIER "x\n", mask);
+
+    violet_assistance_complete ();
+}
+
+static void
+violet_xtra_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res)
+{
+    QmiMessageLocInjectXtraDataOutput *out;
+    GError *error = NULL;
+    gboolean ok;
+
+    out = qmi_client_loc_inject_xtra_data_finish (
+        client, res, &error);
+
+    ok = out &&
+        qmi_message_loc_inject_xtra_data_output_get_result (
+            out, &error);
+
+    if (out)
+        qmi_message_loc_inject_xtra_data_output_unref (out);
+
+    violet_assistance_response (ok, error);
+}
+
+static void
+violet_xtra_send_part (void)
+{
+    QmiMessageLocInjectXtraDataInput *in;
+    GArray *bytes;
+    gsize offset, length;
+    gboolean ok;
+    GError *error = NULL;
+
+    ctx->xtra_response_ok = FALSE;
+    ctx->xtra_indication_seen = FALSE;
+    ctx->xtra_indication_ok = FALSE;
+
+    offset = ((gsize) ctx->xtra_part - 1) * 1024;
+    length = MIN ((gsize) 1024, ctx->xtra_size - offset);
+
+    bytes = g_array_sized_new (
+        FALSE, FALSE, sizeof (guint8), length);
+
+    g_array_append_vals (
+        bytes, ctx->xtra_data + offset, length);
+
+    in = qmi_message_loc_inject_xtra_data_input_new ();
+
+    ok =
+        qmi_message_loc_inject_xtra_data_input_set_total_size (
+            in, (guint32) ctx->xtra_size, &error) &&
+        qmi_message_loc_inject_xtra_data_input_set_total_parts (
+            in, ctx->xtra_total_parts, &error) &&
+        qmi_message_loc_inject_xtra_data_input_set_part_number (
+            in, ctx->xtra_part, &error) &&
+        qmi_message_loc_inject_xtra_data_input_set_part_data (
+            in, bytes, &error);
+
+    g_array_unref (bytes);
+
+    if (!ok) {
+        qmi_message_loc_inject_xtra_data_input_unref (in);
+        violet_assistance_response (FALSE, error);
+        return;
+    }
+
+    qmi_client_loc_inject_xtra_data (
+        ctx->client, in, 10, ctx->cancellable,
+        (GAsyncReadyCallback) violet_xtra_ready, NULL);
+
+    qmi_message_loc_inject_xtra_data_input_unref (in);
+}
+
+static void
+violet_xtra_start (void)
+{
+    GError *error = NULL;
+
+    if (!g_file_get_contents (
+            inject_xtra_file,
+            &ctx->xtra_data,
+            &ctx->xtra_size, &error)) {
+        violet_assistance_response (FALSE, error);
+        return;
+    }
+
+    if (!ctx->xtra_size ||
+        ctx->xtra_size > 4 * 1024 * 1024) {
+        g_printerr ("XTRA_INJECT: invalid file size\n");
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    ctx->xtra_part = 1;
+    ctx->xtra_total_parts =
+        (ctx->xtra_size + 1023) / 1024;
+
+    g_print ("XTRA_INJECT: size=%" G_GSIZE_FORMAT
+             " total_parts=%u\n",
+             ctx->xtra_size, ctx->xtra_total_parts);
+
+    ctx->xtra_validity_indication_id =
+        g_signal_connect (
+            ctx->client, "inject-xtra-data",
+            G_CALLBACK (violet_xtra_received), NULL);
+
+    violet_xtra_send_part ();
+}
+
 static gboolean
 noop_cb (gpointer unused)
 {
@@ -1937,6 +2369,21 @@ qmicli_loc_run (QmiDevice    *device,
     ctx->device = g_object_ref (device);
     ctx->client = g_object_ref (client);
     ctx->cancellable = g_object_ref (cancellable);
+
+    if (get_xtra_source_flag) {
+        violet_source_start ();
+        return;
+    }
+
+    if (inject_utc_str) {
+        violet_utc_start ();
+        return;
+    }
+
+    if (inject_xtra_file) {
+        violet_xtra_start ();
+        return;
+    }
 
     if (get_xtra_validity_flag) {
         violet_xtra_validity_start ();
