@@ -787,7 +787,12 @@
                      "id"         : "0x10",
                      "type"       : "TLV",
                      "since"      : "1.22",
-                     "format"     : "guint16" } ] },
+                     "format"     : "guint16" },
+                   { "name"       : "Success Constellation Mask",
+                     "id"         : "0x11",
+                     "type"       : "TLV",
+                     "since"      : "1.22",
+                     "format"     : "guint64" } ] },
 
 {
   "name": "Get Predicted Orbits Data Validity",
