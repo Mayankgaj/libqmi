@@ -884,6 +884,63 @@ register_events_ready (QmiClientLoc *client,
     qmi_message_loc_register_events_output_unref (output);
 }
 
+
+static guint64
+violet_read_le (const guint8 *p, guint n)
+{
+    guint64 value = 0;
+    guint i;
+
+    for (i = 0; i < n; i++)
+        value |= ((guint64) p[i]) << (8 * i);
+
+    return value;
+}
+
+static void
+violet_decode_sv_measurements (guint8 type,
+                               const guint8 *value,
+                               gsize length)
+{
+    guint count, i;
+    const guint record_size = 90;
+
+    if (length < 1)
+        return;
+
+    count = value[0];
+
+    if (count > (type == 0x1b ? 16 : 8) ||
+        length != 1 + count * record_size) {
+        g_print ("MEAS_LAYOUT: type=0x%02x "
+                 "count=%u length=%" G_GSIZE_FORMAT
+                 " unsupported-layout\n",
+                 type, count, length);
+        return;
+    }
+
+    g_print ("MEAS_ARRAY: type=0x%02x count=%u\n",
+             type, count);
+
+    for (i = 0; i < count; i++) {
+        const guint8 *r = value + 1 + i * record_size;
+
+        g_print ("MEAS_SV: id=%u state=%u "
+                 "valid=0x%04x nav=0x%02x "
+                 "status_valid=0x%" G_GINT64_MODIFIER "x "
+                 "status=0x%" G_GINT64_MODIFIER "x "
+                 "cn0_raw=%.1f loss_lock_raw=%u\n",
+                 (guint) violet_read_le (r, 2),
+                 (guint) violet_read_le (r + 3, 4),
+                 (guint) violet_read_le (r + 7, 2),
+                 (guint) r[10],
+                 violet_read_le (r + 11, 8),
+                 violet_read_le (r + 19, 8),
+                 violet_read_le (r + 27, 2) / 10.0,
+                 (guint) r[60]);
+    }
+}
+
 static void
 violet_raw_tlv (guint8 type, const guint8 *value, gsize length, gpointer user_data)
 {
@@ -892,6 +949,15 @@ violet_raw_tlv (guint8 type, const guint8 *value, gsize length, gpointer user_da
     gsize i;
 
     context->raw_measurement_tlv_count++;
+
+    if (type == 0x1b || type == 0x2e)
+        violet_decode_sv_measurements (
+            type, value, length);
+
+    if (type == 0x1c && length == 4)
+        g_print ("MEAS_CLOCK: reset_count=%u\n",
+                 (guint) violet_read_le (value, 4));
+
     for (i = 0; i < length; i++)
         g_string_append_printf (hex, "%02x", (guint) value[i]);
     g_print ("MEAS_TLV: packet=%" G_GUINT64_FORMAT
