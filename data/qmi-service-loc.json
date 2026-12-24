@@ -787,5 +787,97 @@
                      "id"         : "0x10",
                      "type"       : "TLV",
                      "since"      : "1.22",
-                     "format"     : "guint16" } ] }
+                     "format"     : "guint16" } ] },
+
+{
+  "name": "Get Predicted Orbits Data Validity",
+  "type": "Message",
+  "service": "LOC",
+  "id": "0x0037",
+  "since": "1.22",
+  "output": [
+    {
+      "common-ref": "Operation Result"
+    }
+  ]
+},
+
+{
+  "name": "Get Predicted Orbits Data Validity",
+  "type": "Indication",
+  "service": "LOC",
+  "id": "0x0037",
+  "since": "1.22",
+  "output": [
+    {
+      "common-ref": "LOC Indication Status"
+    },
+    {
+      "name": "Validity Info",
+      "id": "0x10",
+      "type": "TLV",
+      "since": "1.22",
+      "format": "sequence",
+      "contents": [
+        {
+          "name": "Start Time UTC",
+          "format": "guint64"
+        },
+        {
+          "name": "Duration Hours",
+          "format": "guint16"
+        }
+      ]
+    }
+  ]
+},
+
+{
+  "name": "Inject UTC Time",
+  "type": "Message",
+  "service": "LOC",
+  "id": "0x0038",
+  "since": "1.22",
+  "input": [
+    {
+      "name": "UTC Time",
+      "id": "0x01",
+      "type": "TLV",
+      "since": "1.22",
+      "format": "guint64"
+    },
+    {
+      "name": "Time Uncertainty",
+      "id": "0x02",
+      "type": "TLV",
+      "since": "1.22",
+      "format": "guint32"
+    },
+    {
+      "name": "Time Source",
+      "id": "0x10",
+      "type": "TLV",
+      "since": "1.22",
+      "format": "guint32"
+    }
+  ],
+  "output": [
+    {
+      "common-ref": "Operation Result"
+    }
+  ]
+},
+
+{
+  "name": "Inject UTC Time",
+  "type": "Indication",
+  "service": "LOC",
+  "id": "0x0038",
+  "since": "1.22",
+  "output": [
+    {
+      "common-ref": "LOC Indication Status"
+    }
+  ]
+}
 ]
