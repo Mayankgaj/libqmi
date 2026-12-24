@@ -1026,6 +1026,32 @@ violet_raw_tlv (guint8 type, const guint8 *value, gsize length, gpointer user_da
     }
 
 
+    switch (type) {
+    case 0x1e:
+        g_print ("MEAS_SIGNAL_TYPE: length=%"
+                 G_GSIZE_FORMAT "\n", length);
+        break;
+
+    case 0x1f:
+        g_print ("MEAS_INTERFERENCE: length=%"
+                 G_GSIZE_FORMAT "\n", length);
+        break;
+
+    case 0x3f:
+        g_print ("MEAS_JAMMED_SIGNAL: length=%"
+                 G_GSIZE_FORMAT "\n", length);
+        break;
+
+    case 0x43:
+        g_print ("MEAS_AGC: length=%"
+                 G_GSIZE_FORMAT "\n", length);
+        break;
+
+    default:
+        break;
+    }
+
+
     if (type == 0x1b || type == 0x2e)
         violet_decode_sv_measurements (
             type, value, length);
