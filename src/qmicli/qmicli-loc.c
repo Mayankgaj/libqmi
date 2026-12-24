@@ -92,6 +92,7 @@ static gboolean assistance_requests_flag;
 #define VIOLET_MEASUREMENT_IND 0x0086
 static gboolean diagnose_stopping;
 static gboolean diagnose_start_pending;
+static gboolean diagnose_start_failed;
 
 static gboolean stop_flag;
 static gboolean get_position_report_flag;
@@ -991,6 +992,106 @@ violet_decode_sv_measurements (guint8 type,
     }
 }
 
+
+static gfloat
+violet_read_float_le (const guint8 *value)
+{
+    guint32 bits = (guint32) violet_read_le (value, 4);
+    gfloat result;
+
+    memcpy (&result, &bits, sizeof (result));
+    return result;
+}
+
+static void
+violet_decode_clock_tlv (guint8 type,
+                         const guint8 *value,
+                         gsize length)
+{
+    switch (type) {
+    case 0x10:
+        if (length != 12)
+            break;
+
+        g_print ("MEAS_FREQ: drift_mps=%.6f "
+                 "unc_mps=%.6f source=%u\n",
+                 violet_read_float_le (value),
+                 violet_read_float_le (value + 4),
+                 (guint) violet_read_le (value + 8, 4));
+        return;
+
+    case 0x11:
+        if (length != 2)
+            break;
+
+        g_print ("MEAS_LEAP: seconds=%u uncertainty=%u\n",
+                 (guint) value[0], (guint) value[1]);
+        return;
+
+    case 0x12:
+    case 0x13:
+    case 0x14:
+    case 0x15:
+    case 0x16:
+    case 0x17:
+        if (length != 9)
+            break;
+
+        g_print ("MEAS_BIAS: type=0x%02x valid=0x%02x "
+                 "bias_ms=%.6f unc_ms=%.6f\n",
+                 (guint) type,
+                 (guint) value[0],
+                 violet_read_float_le (value + 1),
+                 violet_read_float_le (value + 5));
+        return;
+
+    case 0x18:
+        if (length != 18)
+            break;
+
+        g_print ("MEAS_TIME: system=%u week=%u "
+                 "tow_ms=%u bias_ms=%.6f unc_ms=%.6f\n",
+                 (guint) violet_read_le (value, 4),
+                 (guint) violet_read_le (value + 4, 2),
+                 (guint) violet_read_le (value + 6, 4),
+                 violet_read_float_le (value + 10),
+                 violet_read_float_le (value + 14));
+        return;
+
+    case 0x19:
+        if (length != 15)
+            break;
+
+        g_print ("MEAS_GLO_TIME: four_year=%u day=%u "
+                 "tod_ms=%u bias_ms=%.6f unc_ms=%.6f\n",
+                 (guint) value[0],
+                 (guint) violet_read_le (value + 1, 2),
+                 (guint) violet_read_le (value + 3, 4),
+                 violet_read_float_le (value + 7),
+                 violet_read_float_le (value + 11));
+        return;
+
+    case 0x1a:
+        if (length != 17)
+            break;
+
+        g_print ("MEAS_TIME_EXT: frame_ms=%u rtc_valid=%u "
+                 "rtc_ms=%" G_GUINT64_FORMAT " source=%u\n",
+                 (guint) violet_read_le (value, 4),
+                 (guint) value[4],
+                 (guint64) violet_read_le (value + 5, 8),
+                 (guint) violet_read_le (value + 13, 4));
+        return;
+
+    default:
+        return;
+    }
+
+    g_print ("MEAS_CLOCK_LAYOUT: type=0x%02x "
+             "unexpected_length=%" G_GSIZE_FORMAT "\n",
+             (guint) type, length);
+}
+
 static void
 violet_raw_tlv (guint8 type, const guint8 *value, gsize length, gpointer user_data)
 {
@@ -1000,31 +1101,7 @@ violet_raw_tlv (guint8 type, const guint8 *value, gsize length, gpointer user_da
 
     context->raw_measurement_tlv_count++;
 
-    switch (type) {
-    case 0x1e:
-        g_print ("MEAS_SIGNAL_TYPE: length=%"
-                 G_GSIZE_FORMAT "\n", length);
-        break;
-
-    case 0x1f:
-        g_print ("MEAS_INTERFERENCE: length=%"
-                 G_GSIZE_FORMAT "\n", length);
-        break;
-
-    case 0x3f:
-        g_print ("MEAS_JAMMED_SIGNAL: length=%"
-                 G_GSIZE_FORMAT "\n", length);
-        break;
-
-    case 0x43:
-        g_print ("MEAS_AGC: length=%"
-                 G_GSIZE_FORMAT "\n", length);
-        break;
-
-    default:
-        break;
-    }
-
+    violet_decode_clock_tlv (type, value, length);
 
     switch (type) {
     case 0x1e:
@@ -1101,8 +1178,10 @@ violet_raw_indication (QmiDevice *device, QmiMessage *message, gpointer user_dat
 
     context->raw_measurement_count++;
     g_print ("MEAS_RAW: packet=%" G_GUINT64_FORMAT
-             " monotonic_us=%" G_GINT64_FORMAT " cid=%u msg=0x%04x\n",
+             " monotonic_us=%" G_GINT64_FORMAT
+             " utc_us=%" G_GINT64_FORMAT " cid=%u msg=0x%04x\n",
              context->raw_measurement_count, g_get_monotonic_time (),
+             g_get_real_time (),
              (guint) qmi_message_get_client_id (message),
              (guint) qmi_message_get_message_id (message));
     qmi_message_foreach_raw_tlv (message, violet_raw_tlv, context);
@@ -1791,7 +1870,7 @@ diagnose_stop_ready (QmiClientLoc *client,
         qmi_message_loc_stop_output_unref (output);
 
     g_clear_error (&error);
-    operation_shutdown (ok);
+    operation_shutdown (ok && !diagnose_start_failed);
 }
 
 static void
@@ -1848,6 +1927,7 @@ diagnose_start_ready (QmiClientLoc *client,
         qmi_message_loc_start_output_unref (output);
 
     if (!ok) {
+        diagnose_start_failed = TRUE;
         g_printerr ("DIAG: start failed: %s\n",
                     error ? error->message : "unknown");
         g_clear_error (&error);
