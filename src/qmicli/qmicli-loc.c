@@ -53,6 +53,10 @@ typedef struct {
     QmiClientLoc   *client;
     GCancellable   *cancellable;
     guint           timeout_id;
+    gulong          xtra_validity_indication_id;
+    gboolean        xtra_response_ok;
+    gboolean        xtra_indication_seen;
+    gboolean        xtra_indication_ok;
     MonitoringStep  monitoring_step;
     guint           position_report_indication_id;
     guint           nmea_indication_id;
@@ -96,11 +100,15 @@ static gboolean get_operation_mode_flag;
 static gchar   *set_operation_mode_str;
 static gboolean get_engine_lock_flag;
 static gchar   *set_engine_lock_str;
+static gboolean get_xtra_validity_flag;
 static gboolean noop_flag;
 
 #define DEFAULT_LOC_TIMEOUT_SECS 30
 
 static GOptionEntry entries[] = {
+    { "loc-get-xtra-validity", 0, 0,
+      G_OPTION_ARG_NONE, &get_xtra_validity_flag,
+      "Query predicted orbit data validity", NULL },
     { "loc-raw-measurements", 0, 0, G_OPTION_ARG_NONE, &raw_measurements_flag,
       "Capture raw GNSS measurements with loc-monitor", NULL },
     {
@@ -271,6 +279,7 @@ qmicli_loc_options_enabled (void)
                  !!set_operation_mode_str +
                  get_engine_lock_flag +
                  !!set_engine_lock_str +
+                 get_xtra_validity_flag +
                  noop_flag);
 
     if (raw_measurements_flag && monitor_secs <= 0) {
@@ -310,7 +319,8 @@ qmicli_loc_options_enabled (void)
 
     /* Actions that require receiving QMI indication messages must specify that
      * indications are expected. */
-    if (monitor_secs || diagnose_secs ||
+    if (get_xtra_validity_flag ||
+        monitor_secs || diagnose_secs ||
         get_position_report_flag ||
         get_gnss_sv_info_flag ||
         follow_action ||
@@ -335,6 +345,11 @@ context_free (Context *context)
 
     if (context->timeout_id)
         g_source_remove (context->timeout_id);
+
+    if (context->xtra_validity_indication_id)
+        g_signal_handler_disconnect (
+            context->client,
+            context->xtra_validity_indication_id);
 
     if (context->raw_indication_id) {
         g_signal_handler_disconnect (context->device, context->raw_indication_id);
@@ -1768,6 +1783,143 @@ diagnose_start (void)
     qmi_message_loc_start_input_unref (input);
 }
 
+
+static void
+violet_xtra_validity_complete (void)
+{
+    if (ctx->xtra_response_ok &&
+        ctx->xtra_indication_seen)
+        operation_shutdown (ctx->xtra_indication_ok);
+}
+
+static gboolean
+violet_xtra_validity_timeout (gpointer unused)
+{
+    ctx->timeout_id = 0;
+    g_printerr ("XTRA_VALIDITY: indication timeout\n");
+    operation_shutdown (FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+violet_xtra_validity_received (
+    QmiClientLoc *client,
+    QmiIndicationLocGetPredictedOrbitsDataValidityOutput *output)
+{
+    QmiLocIndicationStatus status;
+    guint64 start = 0;
+    guint16 hours = 0;
+    guint64 now, end;
+    GError *error = NULL;
+
+    ctx->xtra_indication_seen = TRUE;
+    ctx->xtra_indication_ok = FALSE;
+
+    if (!qmi_indication_loc_get_predicted_orbits_data_validity_output_get_indication_status (
+            output, &status, &error)) {
+        g_printerr ("XTRA_VALIDITY: missing status: %s\n",
+                    error ? error->message : "unknown");
+        g_clear_error (&error);
+        violet_xtra_validity_complete ();
+        return;
+    }
+
+    g_print ("XTRA_VALIDITY: modem_status=%u\n",
+             (guint) status);
+
+    if (status != 0) {
+        violet_xtra_validity_complete ();
+        return;
+    }
+
+    if (!qmi_indication_loc_get_predicted_orbits_data_validity_output_get_validity_info (
+            output, &start, &hours, &error)) {
+        g_printerr ("XTRA_VALIDITY: validity TLV absent\n");
+        g_clear_error (&error);
+        violet_xtra_validity_complete ();
+        return;
+    }
+
+    now = (guint64) (g_get_real_time () / G_USEC_PER_SEC);
+
+    if (start > G_MAXUINT64 - ((guint64) hours * 3600)) {
+        g_printerr ("XTRA_VALIDITY: invalid timestamp\n");
+        violet_xtra_validity_complete ();
+        return;
+    }
+
+    end = start + ((guint64) hours * 3600);
+
+    g_print ("XTRA_VALIDITY: start=%" G_GUINT64_FORMAT
+             " duration_hours=%u"
+             " expiry=%" G_GUINT64_FORMAT
+             " now=%" G_GUINT64_FORMAT "\n",
+             start, (guint) hours, end, now);
+
+    g_print ("XTRA_VALIDITY: state=%s\n",
+             hours == 0 ? "empty" :
+             now < start ? "not-yet-valid" :
+             now >= end ? "expired" : "valid");
+
+    ctx->xtra_indication_ok = TRUE;
+    violet_xtra_validity_complete ();
+}
+
+static void
+violet_xtra_validity_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res)
+{
+    QmiMessageLocGetPredictedOrbitsDataValidityOutput *output;
+    GError *error = NULL;
+    gboolean ok;
+
+    output =
+        qmi_client_loc_get_predicted_orbits_data_validity_finish (
+            client, res, &error);
+
+    ok = output &&
+        qmi_message_loc_get_predicted_orbits_data_validity_output_get_result (
+            output, &error);
+
+    if (output)
+        qmi_message_loc_get_predicted_orbits_data_validity_output_unref (
+            output);
+
+    if (!ok) {
+        g_printerr ("XTRA_VALIDITY: request failed: %s\n",
+                    error ? error->message : "unknown");
+        g_clear_error (&error);
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    ctx->xtra_response_ok = TRUE;
+
+    if (!ctx->xtra_indication_seen)
+        ctx->timeout_id = g_timeout_add_seconds (
+            30, violet_xtra_validity_timeout, NULL);
+
+    violet_xtra_validity_complete ();
+}
+
+static void
+violet_xtra_validity_start (void)
+{
+    ctx->xtra_validity_indication_id =
+        g_signal_connect (
+            ctx->client,
+            "get-predicted-orbits-data-validity",
+            G_CALLBACK (violet_xtra_validity_received),
+            NULL);
+
+    qmi_client_loc_get_predicted_orbits_data_validity (
+        ctx->client, NULL, 10,
+        ctx->cancellable,
+        (GAsyncReadyCallback) violet_xtra_validity_ready,
+        NULL);
+}
+
 static gboolean
 noop_cb (gpointer unused)
 {
@@ -1785,6 +1937,11 @@ qmicli_loc_run (QmiDevice    *device,
     ctx->device = g_object_ref (device);
     ctx->client = g_object_ref (client);
     ctx->cancellable = g_object_ref (cancellable);
+
+    if (get_xtra_validity_flag) {
+        violet_xtra_validity_start ();
+        return;
+    }
 
     if (monitor_secs || diagnose_secs) {
         follow_position_report_flag = TRUE;
