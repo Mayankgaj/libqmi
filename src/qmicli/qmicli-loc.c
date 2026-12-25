@@ -80,6 +80,10 @@ typedef struct {
     gulong          monitoring_cancel_id;
     guint           get_engine_lock_indication_id;
     guint           set_engine_lock_indication_id;
+    gulong v7_indication_id;
+    gboolean v7_response_ok;
+    gboolean v7_indication_seen;
+    gboolean v7_indication_ok;
 } Context;
 static Context *ctx;
 
@@ -124,10 +128,30 @@ static gboolean get_xtra_source_flag;
 static gchar *inject_utc_str;
 static gchar *inject_xtra_file;
 static gboolean noop_flag;
+static gboolean v7_service_revision_flag;
+static gboolean v7_fix_criteria_flag;
+static gboolean v7_low_power_mode_flag;
+static gboolean v7_engine_config_flag;
 
 #define DEFAULT_LOC_TIMEOUT_SECS 30
 
 static GOptionEntry entries[] = {
+    { "loc-get-service-revision", 0, 0,
+      G_OPTION_ARG_NONE, &v7_service_revision_flag,
+      "Query GNSS service revision", NULL },
+
+    { "loc-get-fix-criteria", 0, 0,
+      G_OPTION_ARG_NONE, &v7_fix_criteria_flag,
+      "Query GNSS fix criteria", NULL },
+
+    { "loc-get-low-power-mode", 0, 0,
+      G_OPTION_ARG_NONE, &v7_low_power_mode_flag,
+      "Query GNSS low power mode", NULL },
+
+    { "loc-get-engine-config", 0, 0,
+      G_OPTION_ARG_NONE, &v7_engine_config_flag,
+      "Query GNSS engine config", NULL },
+
     { "loc-time-sync-monitor", 0, 0,
       G_OPTION_ARG_NONE, &time_sync_monitor_flag,
       "Passively monitor sensor time synchronization requests", NULL },
@@ -327,6 +351,10 @@ qmicli_loc_options_enabled (void)
                  !!inject_utc_str +
                  !!inject_xtra_file +
                  get_xtra_validity_flag +
+                  v7_service_revision_flag +
+                  v7_fix_criteria_flag +
+                  v7_low_power_mode_flag +
+                  v7_engine_config_flag +
                  noop_flag);
 
     if (assistance_requests_flag && monitor_secs <= 0 && diagnose_secs <= 0) {
@@ -383,7 +411,11 @@ qmicli_loc_options_enabled (void)
 
     /* Actions that require receiving QMI indication messages must specify that
      * indications are expected. */
-    if (get_xtra_source_flag ||
+    if (v7_service_revision_flag ||
+        v7_fix_criteria_flag ||
+        v7_low_power_mode_flag ||
+        v7_engine_config_flag ||
+        get_xtra_source_flag ||
         inject_utc_str || inject_xtra_file ||
         get_xtra_validity_flag ||
         monitor_secs || diagnose_secs ||
@@ -411,6 +443,10 @@ context_free (Context *context)
 
     if (context->timeout_id)
         g_source_remove (context->timeout_id);
+
+    if (context->v7_indication_id)
+        g_signal_handler_disconnect (
+            context->client, context->v7_indication_id);
 
     g_free (context->xtra_data);
 
@@ -2707,6 +2743,439 @@ noop_cb (gpointer unused)
     return G_SOURCE_REMOVE;
 }
 
+
+static gboolean
+v7_query_timeout (gpointer unused)
+{
+    ctx->timeout_id = 0;
+    g_printerr ("V7: indication timeout\n");
+    operation_shutdown (FALSE);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+v7_query_complete (void)
+{
+    if (!ctx->v7_response_ok)
+        return;
+
+    if (!ctx->v7_indication_seen) {
+        if (!ctx->timeout_id)
+            ctx->timeout_id = g_timeout_add_seconds (
+                10, v7_query_timeout, NULL);
+        return;
+    }
+
+    operation_shutdown (ctx->v7_indication_ok);
+}
+
+static void
+v7_service_revision_received (
+    QmiClientLoc *client,
+    QmiIndicationLocGetServiceRevisionOutput *output,
+    gpointer unused)
+{
+    QmiLocIndicationStatus status;
+
+    if (ctx->v7_indication_seen)
+        return;
+
+    ctx->v7_indication_seen = TRUE;
+
+    if (!qmi_indication_loc_get_service_revision_output_get_indication_status (
+            output, &status, NULL)) {
+        g_printerr ("V7: missing indication status\n");
+        v7_query_complete ();
+        return;
+    }
+
+    g_print ("V7: service-revision status=%u\n", (guint) status);
+
+    if (status != 0) {
+        v7_query_complete ();
+        return;
+    }
+
+    ctx->v7_indication_ok = TRUE;
+
+    {
+        guint32 value;
+        if (qmi_indication_loc_get_service_revision_output_get_revision (
+                output, &value, NULL))
+            g_print ("V7: revision=%u\n", (guint) value);
+        else
+            g_print ("V7: revision=not-reported\n");
+    }
+
+    {
+        const gchar * value;
+        if (qmi_indication_loc_get_service_revision_output_get_measurement_engine_version (
+                output, &value, NULL))
+            g_print ("V7: measurement_engine_version=%s\n", value);
+        else
+            g_print ("V7: measurement_engine_version=not-reported\n");
+    }
+
+    {
+        const gchar * value;
+        if (qmi_indication_loc_get_service_revision_output_get_hosted_software_version (
+                output, &value, NULL))
+            g_print ("V7: hosted_software_version=%s\n", value);
+        else
+            g_print ("V7: hosted_software_version=not-reported\n");
+    }
+
+    {
+        const gchar * value;
+        if (qmi_indication_loc_get_service_revision_output_get_gnss_software_version (
+                output, &value, NULL))
+            g_print ("V7: gnss_software_version=%s\n", value);
+        else
+            g_print ("V7: gnss_software_version=not-reported\n");
+    }
+
+    v7_query_complete ();
+}
+
+static void
+v7_service_revision_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res,
+    gpointer unused)
+{
+    GError *error = NULL;
+    QmiMessageLocGetServiceRevisionOutput *output;
+
+    output = qmi_client_loc_get_service_revision_finish (
+        client, res, &error);
+
+    if (!output || !qmi_message_loc_get_service_revision_output_get_result (
+            output, &error)) {
+        g_printerr ("V7: service-revision request failed: %s\n",
+                    error ? error->message : "unknown error");
+        g_clear_error (&error);
+
+        if (output)
+            qmi_message_loc_get_service_revision_output_unref (output);
+
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    qmi_message_loc_get_service_revision_output_unref (output);
+
+    ctx->v7_response_ok = TRUE;
+    v7_query_complete ();
+}
+
+static void
+v7_fix_criteria_received (
+    QmiClientLoc *client,
+    QmiIndicationLocGetFixCriteriaOutput *output,
+    gpointer unused)
+{
+    QmiLocIndicationStatus status;
+
+    if (ctx->v7_indication_seen)
+        return;
+
+    ctx->v7_indication_seen = TRUE;
+
+    if (!qmi_indication_loc_get_fix_criteria_output_get_indication_status (
+            output, &status, NULL)) {
+        g_printerr ("V7: missing indication status\n");
+        v7_query_complete ();
+        return;
+    }
+
+    g_print ("V7: fix-criteria status=%u\n", (guint) status);
+
+    if (status != 0) {
+        v7_query_complete ();
+        return;
+    }
+
+    ctx->v7_indication_ok = TRUE;
+
+    {
+        guint32 value;
+        if (qmi_indication_loc_get_fix_criteria_output_get_horizontal_accuracy (
+                output, &value, NULL))
+            g_print ("V7: horizontal_accuracy=%u\n", (guint) value);
+        else
+            g_print ("V7: horizontal_accuracy=not-reported\n");
+    }
+
+    {
+        guint32 value;
+        if (qmi_indication_loc_get_fix_criteria_output_get_intermediate_report_state (
+                output, &value, NULL))
+            g_print ("V7: intermediate_report_state=%u\n", (guint) value);
+        else
+            g_print ("V7: intermediate_report_state=not-reported\n");
+    }
+
+    {
+        guint32 value;
+        if (qmi_indication_loc_get_fix_criteria_output_get_minimum_interval (
+                output, &value, NULL))
+            g_print ("V7: minimum_interval=%u\n", (guint) value);
+        else
+            g_print ("V7: minimum_interval=not-reported\n");
+    }
+
+    {
+        guint32 value;
+        if (qmi_indication_loc_get_fix_criteria_output_get_altitude_assumed_configuration (
+                output, &value, NULL))
+            g_print ("V7: altitude_assumed_configuration=%u\n", (guint) value);
+        else
+            g_print ("V7: altitude_assumed_configuration=not-reported\n");
+    }
+
+    {
+        guint32 value;
+        if (qmi_indication_loc_get_fix_criteria_output_get_intermediate_report_interval (
+                output, &value, NULL))
+            g_print ("V7: intermediate_report_interval=%u\n", (guint) value);
+        else
+            g_print ("V7: intermediate_report_interval=not-reported\n");
+    }
+
+    {
+        guint32 value;
+        if (qmi_indication_loc_get_fix_criteria_output_get_position_report_timeout (
+                output, &value, NULL))
+            g_print ("V7: position_report_timeout=%u\n", (guint) value);
+        else
+            g_print ("V7: position_report_timeout=not-reported\n");
+    }
+
+    {
+        guint8 value;
+        if (qmi_indication_loc_get_fix_criteria_output_get_share_position (
+                output, &value, NULL))
+            g_print ("V7: share_position=%u\n", (guint) value);
+        else
+            g_print ("V7: share_position=not-reported\n");
+    }
+
+    {
+        guint32 mode, tbm;
+
+        if (qmi_indication_loc_get_fix_criteria_output_get_power_mode (
+                output, &mode, &tbm, NULL))
+            g_print ("V7: power_mode=%u tbm_ms=%u\n",
+                     mode, tbm);
+        else
+            g_print ("V7: power_mode=not-reported\n");
+    }
+
+    v7_query_complete ();
+}
+
+static void
+v7_fix_criteria_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res,
+    gpointer unused)
+{
+    GError *error = NULL;
+    QmiMessageLocGetFixCriteriaOutput *output;
+
+    output = qmi_client_loc_get_fix_criteria_finish (
+        client, res, &error);
+
+    if (!output || !qmi_message_loc_get_fix_criteria_output_get_result (
+            output, &error)) {
+        g_printerr ("V7: fix-criteria request failed: %s\n",
+                    error ? error->message : "unknown error");
+        g_clear_error (&error);
+
+        if (output)
+            qmi_message_loc_get_fix_criteria_output_unref (output);
+
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    qmi_message_loc_get_fix_criteria_output_unref (output);
+
+    ctx->v7_response_ok = TRUE;
+    v7_query_complete ();
+}
+
+static void
+v7_low_power_mode_received (
+    QmiClientLoc *client,
+    QmiIndicationLocGetLowPowerModeOutput *output,
+    gpointer unused)
+{
+    QmiLocIndicationStatus status;
+
+    if (ctx->v7_indication_seen)
+        return;
+
+    ctx->v7_indication_seen = TRUE;
+
+    if (!qmi_indication_loc_get_low_power_mode_output_get_indication_status (
+            output, &status, NULL)) {
+        g_printerr ("V7: missing indication status\n");
+        v7_query_complete ();
+        return;
+    }
+
+    g_print ("V7: low-power-mode status=%u\n", (guint) status);
+
+    if (status != 0) {
+        v7_query_complete ();
+        return;
+    }
+
+    ctx->v7_indication_ok = TRUE;
+
+    {
+        guint8 value;
+        if (qmi_indication_loc_get_low_power_mode_output_get_low_power_mode (
+                output, &value, NULL))
+            g_print ("V7: low_power_mode=%u\n", (guint) value);
+        else
+            g_print ("V7: low_power_mode=not-reported\n");
+    }
+
+    v7_query_complete ();
+}
+
+static void
+v7_low_power_mode_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res,
+    gpointer unused)
+{
+    GError *error = NULL;
+    QmiMessageLocGetLowPowerModeOutput *output;
+
+    output = qmi_client_loc_get_low_power_mode_finish (
+        client, res, &error);
+
+    if (!output || !qmi_message_loc_get_low_power_mode_output_get_result (
+            output, &error)) {
+        g_printerr ("V7: low-power-mode request failed: %s\n",
+                    error ? error->message : "unknown error");
+        g_clear_error (&error);
+
+        if (output)
+            qmi_message_loc_get_low_power_mode_output_unref (output);
+
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    qmi_message_loc_get_low_power_mode_output_unref (output);
+
+    ctx->v7_response_ok = TRUE;
+    v7_query_complete ();
+}
+
+static void
+v7_engine_config_received (
+    QmiClientLoc *client,
+    QmiIndicationLocGetEngineConfigOutput *output,
+    gpointer unused)
+{
+    QmiLocIndicationStatus status;
+
+    if (ctx->v7_indication_seen)
+        return;
+
+    ctx->v7_indication_seen = TRUE;
+
+    if (!qmi_indication_loc_get_engine_config_output_get_indication_status (
+            output, &status, NULL)) {
+        g_printerr ("V7: missing indication status\n");
+        v7_query_complete ();
+        return;
+    }
+
+    g_print ("V7: engine-config status=%u\n", (guint) status);
+
+    if (status != 0) {
+        v7_query_complete ();
+        return;
+    }
+
+    ctx->v7_indication_ok = TRUE;
+
+    {
+        guint8 value;
+        if (qmi_indication_loc_get_engine_config_output_get_injected_position_control (
+                output, &value, NULL))
+            g_print ("V7: injected_position_control=%u\n", (guint) value);
+        else
+            g_print ("V7: injected_position_control=not-reported\n");
+    }
+
+    {
+        guint8 value;
+        if (qmi_indication_loc_get_engine_config_output_get_filter_sv_usage (
+                output, &value, NULL))
+            g_print ("V7: filter_sv_usage=%u\n", (guint) value);
+        else
+            g_print ("V7: filter_sv_usage=not-reported\n");
+    }
+
+    {
+        guint8 value;
+        if (qmi_indication_loc_get_engine_config_output_get_store_assistance_data (
+                output, &value, NULL))
+            g_print ("V7: store_assistance_data=%u\n", (guint) value);
+        else
+            g_print ("V7: store_assistance_data=not-reported\n");
+    }
+
+    {
+        guint8 value;
+        if (qmi_indication_loc_get_engine_config_output_get_enable_faster_ttff (
+                output, &value, NULL))
+            g_print ("V7: enable_faster_ttff=%u\n", (guint) value);
+        else
+            g_print ("V7: enable_faster_ttff=not-reported\n");
+    }
+
+    v7_query_complete ();
+}
+
+static void
+v7_engine_config_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res,
+    gpointer unused)
+{
+    GError *error = NULL;
+    QmiMessageLocGetEngineConfigOutput *output;
+
+    output = qmi_client_loc_get_engine_config_finish (
+        client, res, &error);
+
+    if (!output || !qmi_message_loc_get_engine_config_output_get_result (
+            output, &error)) {
+        g_printerr ("V7: engine-config request failed: %s\n",
+                    error ? error->message : "unknown error");
+        g_clear_error (&error);
+
+        if (output)
+            qmi_message_loc_get_engine_config_output_unref (output);
+
+        operation_shutdown (FALSE);
+        return;
+    }
+
+    qmi_message_loc_get_engine_config_output_unref (output);
+
+    ctx->v7_response_ok = TRUE;
+    v7_query_complete ();
+}
+
 void
 qmicli_loc_run (QmiDevice    *device,
                 QmiClientLoc *client,
@@ -2916,6 +3385,96 @@ qmicli_loc_run (QmiDevice    *device,
         return;
     }
 #endif
+
+
+    if (v7_service_revision_flag) {
+
+        ctx->v7_indication_id = g_signal_connect (
+            ctx->client,
+            "get-service-revision",
+            G_CALLBACK (v7_service_revision_received),
+            NULL);
+
+        qmi_client_loc_get_service_revision (
+            ctx->client,
+            NULL,
+            10,
+            ctx->cancellable,
+            (GAsyncReadyCallback) v7_service_revision_ready,
+            NULL);
+
+        return;
+    }
+
+    if (v7_fix_criteria_flag) {
+
+        ctx->v7_indication_id = g_signal_connect (
+            ctx->client,
+            "get-fix-criteria",
+            G_CALLBACK (v7_fix_criteria_received),
+            NULL);
+
+        qmi_client_loc_get_fix_criteria (
+            ctx->client,
+            NULL,
+            10,
+            ctx->cancellable,
+            (GAsyncReadyCallback) v7_fix_criteria_ready,
+            NULL);
+
+        return;
+    }
+
+    if (v7_low_power_mode_flag) {
+
+        ctx->v7_indication_id = g_signal_connect (
+            ctx->client,
+            "get-low-power-mode",
+            G_CALLBACK (v7_low_power_mode_received),
+            NULL);
+
+        qmi_client_loc_get_low_power_mode (
+            ctx->client,
+            NULL,
+            10,
+            ctx->cancellable,
+            (GAsyncReadyCallback) v7_low_power_mode_ready,
+            NULL);
+
+        return;
+    }
+
+    if (v7_engine_config_flag) {
+
+        QmiMessageLocGetEngineConfigInput *input;
+
+        input = qmi_message_loc_get_engine_config_input_new ();
+
+        if (!qmi_message_loc_get_engine_config_input_set_configuration_mask (
+                input, 0x0000000F, NULL)) {
+            qmi_message_loc_get_engine_config_input_unref (input);
+            operation_shutdown (FALSE);
+            return;
+        }
+
+        ctx->v7_indication_id = g_signal_connect (
+            ctx->client,
+            "get-engine-config",
+            G_CALLBACK (v7_engine_config_received),
+            NULL);
+
+        qmi_client_loc_get_engine_config (
+            ctx->client,
+            input,
+            10,
+            ctx->cancellable,
+            (GAsyncReadyCallback) v7_engine_config_ready,
+            NULL);
+
+        qmi_message_loc_get_engine_config_input_unref (input);
+
+        return;
+    }
 
     /* Just client allocate/release? */
     if (noop_flag) {

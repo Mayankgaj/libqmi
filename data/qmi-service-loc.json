@@ -895,5 +895,250 @@
       "common-ref": "LOC Indication Status"
     }
   ]
+},
+
+{
+  "name": "Get Service Revision",
+  "type": "Message",
+  "service": "LOC",
+  "id": "0x0032",
+  "since": "1.38",
+  "output": [
+    {
+      "common-ref": "Operation Result"
+    }
+  ]
+},
+
+{
+  "name": "Get Service Revision",
+  "type": "Indication",
+  "service": "LOC",
+  "id": "0x0032",
+  "since": "1.38",
+  "output": [
+    {
+      "common-ref": "LOC Indication Status"
+    },
+    {
+      "name": "Revision",
+      "id": "0x02",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint32"
+    },
+    {
+      "name": "Measurement Engine Version",
+      "id": "0x10",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "string",
+      "max-size": "128"
+    },
+    {
+      "name": "Hosted Software Version",
+      "id": "0x11",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "string",
+      "max-size": "128"
+    },
+    {
+      "name": "GNSS Software Version",
+      "id": "0x12",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "string",
+      "max-size": "256"
+    }
+  ]
+},
+
+{
+  "name": "Get Fix Criteria",
+  "type": "Message",
+  "service": "LOC",
+  "id": "0x0033",
+  "since": "1.38",
+  "output": [
+    {
+      "common-ref": "Operation Result"
+    }
+  ]
+},
+
+{
+  "name": "Get Fix Criteria",
+  "type": "Indication",
+  "service": "LOC",
+  "id": "0x0033",
+  "since": "1.38",
+  "output": [
+    {
+      "common-ref": "LOC Indication Status"
+    },
+    {
+      "name": "Horizontal Accuracy",
+      "id": "0x10",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint32"
+    },
+    {
+      "name": "Intermediate Report State",
+      "id": "0x11",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint32"
+    },
+    {
+      "name": "Minimum Interval",
+      "id": "0x12",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint32"
+    },
+    {
+      "name": "Altitude Assumed Configuration",
+      "id": "0x14",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint32"
+    },
+    {
+      "name": "Intermediate Report Interval",
+      "id": "0x15",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint32"
+    },
+    {
+      "name": "Position Report Timeout",
+      "id": "0x16",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint32"
+    },
+    {
+      "name": "Share Position",
+      "id": "0x17",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint8"
+    },
+    {
+      "name": "Power Mode",
+      "id": "0x18",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "sequence",
+      "contents": [
+        {
+          "name": "Mode",
+          "format": "guint32"
+        },
+        {
+          "name": "Time Between Measurements",
+          "format": "guint32"
+        }
+      ]
+    }
+  ]
+},
+
+{
+  "name": "Get Low Power Mode",
+  "type": "Message",
+  "service": "LOC",
+  "id": "0x0041",
+  "since": "1.38",
+  "output": [
+    {
+      "common-ref": "Operation Result"
+    }
+  ]
+},
+
+{
+  "name": "Get Low Power Mode",
+  "type": "Indication",
+  "service": "LOC",
+  "id": "0x0041",
+  "since": "1.38",
+  "output": [
+    {
+      "common-ref": "LOC Indication Status"
+    },
+    {
+      "name": "Low Power Mode",
+      "id": "0x10",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint8"
+    }
+  ]
+},
+
+{
+  "name": "Get Engine Config",
+  "type": "Message",
+  "service": "LOC",
+  "id": "0x005F",
+  "since": "1.38",
+  "output": [
+    {
+      "common-ref": "Operation Result"
+    }
+  ],
+  "input": [
+    {
+      "name": "Configuration Mask",
+      "id": "0x01",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint32"
+    }
+  ]
+},
+
+{
+  "name": "Get Engine Config",
+  "type": "Indication",
+  "service": "LOC",
+  "id": "0x005F",
+  "since": "1.38",
+  "output": [
+    {
+      "common-ref": "LOC Indication Status"
+    },
+    {
+      "name": "Injected Position Control",
+      "id": "0x10",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint8"
+    },
+    {
+      "name": "Filter SV Usage",
+      "id": "0x11",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint8"
+    },
+    {
+      "name": "Store Assistance Data",
+      "id": "0x12",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint8"
+    },
+    {
+      "name": "Enable Faster TTFF",
+      "id": "0x13",
+      "type": "TLV",
+      "since": "1.38",
+      "format": "guint8"
+    }
+  ]
 }
 ]
