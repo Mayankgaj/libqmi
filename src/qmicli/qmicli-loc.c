@@ -74,6 +74,10 @@ typedef struct {
     guint           set_nmea_types_indication_id;
     guint           get_operation_mode_indication_id;
     guint           set_operation_mode_indication_id;
+    gboolean        mode_response_ok;
+    gboolean        mode_indication_seen;
+    gboolean        mode_indication_ok;
+    gulong          monitoring_cancel_id;
     guint           get_engine_lock_indication_id;
     guint           set_engine_lock_indication_id;
 } Context;
@@ -86,6 +90,13 @@ static gint diagnose_secs;
 static gint monitor_secs;
 static gboolean raw_measurements_flag;
 static gboolean assistance_requests_flag;
+static gboolean time_sync_monitor_flag;
+static gboolean engine_debug_flag;
+static gboolean optional_events_retried;
+static gint power_mode;
+
+#define VIOLET_TIME_SYNC_MASK G_GUINT64_CONSTANT(0x800)
+#define VIOLET_ENGINE_DEBUG_MASK G_GUINT64_CONSTANT(0x0002000000000000)
 
 #define VIOLET_ASSISTANCE_MASK G_GUINT64_CONSTANT(0x70)
 #define VIOLET_MEASUREMENT_MASK G_GUINT64_CONSTANT(0x01000000)
@@ -117,6 +128,15 @@ static gboolean noop_flag;
 #define DEFAULT_LOC_TIMEOUT_SECS 30
 
 static GOptionEntry entries[] = {
+    { "loc-time-sync-monitor", 0, 0,
+      G_OPTION_ARG_NONE, &time_sync_monitor_flag,
+      "Passively monitor sensor time synchronization requests", NULL },
+    { "loc-engine-debug", 0, 0,
+      G_OPTION_ARG_NONE, &engine_debug_flag,
+      "Monitor optional Qualcomm engine debug events", NULL },
+    { "loc-power-mode", 0, 0,
+      G_OPTION_ARG_INT, &power_mode,
+      "Request M1 full power in a diagnostic session", "1" },
     { "loc-assistance-requests", 0, 0,
       G_OPTION_ARG_NONE, &assistance_requests_flag,
       "Monitor modem assistance requests", NULL },
@@ -309,13 +329,25 @@ qmicli_loc_options_enabled (void)
                  get_xtra_validity_flag +
                  noop_flag);
 
-    if (assistance_requests_flag && monitor_secs <= 0) {
-        g_printerr ("error: assistance monitoring requires loc-monitor\\n");
+    if (assistance_requests_flag && monitor_secs <= 0 && diagnose_secs <= 0) {
+        g_printerr ("error: assistance monitoring requires loc-monitor\n");
         exit (EXIT_FAILURE);
     }
 
-    if (raw_measurements_flag && monitor_secs <= 0) {
+    if (raw_measurements_flag && monitor_secs <= 0 && diagnose_secs <= 0) {
         g_printerr ("error: --loc-raw-measurements requires --loc-monitor\n");
+        exit (EXIT_FAILURE);
+    }
+
+    if ((time_sync_monitor_flag || engine_debug_flag) &&
+        monitor_secs <= 0 && diagnose_secs <= 0) {
+        g_printerr ("error: diagnostic events require monitor or diagnose\n");
+        exit (EXIT_FAILURE);
+    }
+
+    if (power_mode != 0 &&
+        (power_mode != 1 || diagnose_secs <= 0)) {
+        g_printerr ("error: M1 requires --loc-diagnose\n");
         exit (EXIT_FAILURE);
     }
 
@@ -325,7 +357,7 @@ qmicli_loc_options_enabled (void)
     }
 
     if (diagnose_secs < 0 || diagnose_secs > 3600) {
-        g_printerr ("error: invalid diagnostic duration\\n");
+        g_printerr ("error: invalid diagnostic duration\n");
         exit (EXIT_FAILURE);
     }
 
@@ -429,6 +461,11 @@ context_free (Context *context)
     if (context->set_engine_lock_indication_id)
         g_signal_handler_disconnect (context->client, context->set_engine_lock_indication_id);
 
+    if (context->monitoring_cancel_id)
+        g_signal_handler_disconnect (
+            context->cancellable,
+            context->monitoring_cancel_id);
+
     g_clear_object (&context->cancellable);
     g_clear_object (&context->client);
     g_clear_object (&context->device);
@@ -478,6 +515,7 @@ monitoring_cancelled (GCancellable *cancellable)
     }
 
     if (monitor_secs) {
+        g_print ("MONITOR: cancelled before scheduled completion\n");
         operation_shutdown (TRUE);
         return;
     }
@@ -887,10 +925,18 @@ static void
 monitoring_step_setup_timeout (void)
 {
     /* User can use Ctrl+C to cancel the monitoring at any time */
-    g_cancellable_connect (ctx->cancellable,
-                           G_CALLBACK (monitoring_cancelled),
-                           NULL,
-                           NULL);
+    ctx->monitoring_cancel_id =
+        g_signal_connect (
+            ctx->cancellable,
+            "cancelled",
+            G_CALLBACK (monitoring_cancelled),
+            NULL);
+
+    if (g_cancellable_is_cancelled (ctx->cancellable)) {
+        g_printerr ("MONITOR: cancelled before tracking setup\n");
+        operation_shutdown (FALSE);
+        return;
+    }
 
     /* For non-follow requests, we also setup a timeout */
     if (get_position_report_flag || get_gnss_sv_info_flag)
@@ -902,6 +948,8 @@ monitoring_step_setup_timeout (void)
     ctx->monitoring_step++;
     monitoring_step_run ();
 }
+
+static void monitoring_step_register_events (void);
 
 static void
 register_events_ready (QmiClientLoc *client,
@@ -922,6 +970,19 @@ register_events_ready (QmiClientLoc *client,
         g_printerr ("error: could not register location tracking events: %s\n", error->message);
         qmi_message_loc_register_events_output_unref (output);
         g_error_free (error);
+
+        if (!optional_events_retried &&
+            (engine_debug_flag || time_sync_monitor_flag) &&
+            !g_cancellable_is_cancelled (ctx->cancellable)) {
+            optional_events_retried = TRUE;
+            engine_debug_flag = FALSE;
+            time_sync_monitor_flag = FALSE;
+
+            g_print ("MONITOR: retrying without optional debug events\n");
+            monitoring_step_register_events ();
+            return;
+        }
+
         operation_shutdown (FALSE);
         return;
     }
@@ -1115,13 +1176,28 @@ violet_raw_tlv (guint8 type, const guint8 *value, gsize length, gpointer user_da
         break;
 
     case 0x3f:
-        g_print ("MEAS_JAMMED_SIGNAL: length=%"
-                 G_GSIZE_FORMAT "\n", length);
+        if (length == 8)
+            g_print ("MEAS_JAMMED_SIGNAL: mask=0x%"
+                     G_GINT64_MODIFIER "x\n",
+                     violet_read_le (value, 8));
+        else
+            g_print ("MEAS_JAMMED_SIGNAL: unsupported length=%"
+                     G_GSIZE_FORMAT "\n", length);
         break;
 
     case 0x43:
-        g_print ("MEAS_AGC: length=%"
-                 G_GSIZE_FORMAT "\n", length);
+        if (length == 4) {
+            guint status = (guint) violet_read_le (value, 4);
+
+            g_print ("MEAS_AGC: status=%u state=%s\n",
+                     status,
+                     status == 0 ? "no-saturation" :
+                     status == 1 ? "maximum-gain-saturation" :
+                     status == 2 ? "minimum-gain-saturation" :
+                     "unknown");
+        } else
+            g_print ("MEAS_AGC: unsupported length=%"
+                     G_GSIZE_FORMAT "\n", length);
         break;
 
     default:
@@ -1146,6 +1222,63 @@ violet_raw_tlv (guint8 type, const guint8 *value, gsize length, gpointer user_da
 }
 
 static void
+violet_debug_tlv (guint8 type,
+                  const guint8 *value,
+                  gsize length,
+                  gpointer user_data)
+{
+    GString *hex = g_string_sized_new (length * 2 + 1);
+    gsize i;
+
+    (void) user_data;
+
+    if (type == 0x19 && length == 8) {
+        g_print ("DEBUG_JAMMED: mask=0x%"
+                 G_GINT64_MODIFIER "x\n",
+                 violet_read_le (value, 8));
+    }
+
+    if (length == 4) {
+        guint32 raw = (guint32) violet_read_le (value, 4);
+
+        switch (type) {
+        case 0x16:
+            g_print ("DEBUG_OSCILLATOR: raw=%u\n", raw);
+            break;
+
+        case 0x17:
+            g_print ("DEBUG_RECEIVER_RECOVERY: raw=%u\n", raw);
+            break;
+
+        case 0x59:
+        case 0x5a:
+        case 0x5b:
+            g_print ("DEBUG_AGC: band=%s status=%u state=%s\n",
+                     type == 0x59 ? "L1" :
+                     type == 0x5a ? "L2" : "L5",
+                     raw,
+                     raw == 0 ? "no-saturation" :
+                     raw == 1 ? "maximum-gain-saturation" :
+                     raw == 2 ? "minimum-gain-saturation" :
+                     "unknown");
+            break;
+
+        default:
+            break;
+        }
+    }
+
+    for (i = 0; i < length; i++)
+        g_string_append_printf (hex, "%02x", (guint) value[i]);
+
+    g_print ("DEBUG_TLV: type=0x%02x len=%"
+             G_GSIZE_FORMAT " hex=%s\n",
+             (guint) type, length, hex->str);
+
+    g_string_free (hex, TRUE);
+}
+
+static void
 violet_raw_indication (QmiDevice *device, QmiMessage *message, gpointer user_data)
 {
     Context *context = user_data;
@@ -1161,11 +1294,32 @@ violet_raw_indication (QmiDevice *device, QmiMessage *message, gpointer user_dat
 
     msg_id = qmi_message_get_message_id (message);
 
+    if (time_sync_monitor_flag && msg_id == 0x002f) {
+        g_print ("TIME_SYNC_REQUEST: monotonic_us=%"
+                 G_GINT64_FORMAT " utc_us=%"
+                 G_GINT64_FORMAT "\n",
+                 g_get_monotonic_time (), g_get_real_time ());
+
+        qmi_message_foreach_raw_tlv (
+            message, violet_debug_tlv, NULL);
+        return;
+    }
+
+    if (engine_debug_flag && msg_id == 0x00e6) {
+        g_print ("ENGINE_DEBUG: monotonic_us=%"
+                 G_GINT64_FORMAT "\n",
+                 g_get_monotonic_time ());
+
+        qmi_message_foreach_raw_tlv (
+            message, violet_debug_tlv, NULL);
+        return;
+    }
+
     if (assistance_requests_flag &&
         (msg_id == 0x0028 ||
          msg_id == 0x0029 ||
          msg_id == 0x002a)) {
-        g_print ("ASSISTANCE_REQUEST: type=%s msg=0x%04x\\n",
+        g_print ("ASSISTANCE_REQUEST: type=%s msg=0x%04x\n",
                  msg_id == 0x0028 ? "UTC_TIME" :
                  msg_id == 0x0029 ? "XTRA" : "POSITION",
                  msg_id);
@@ -1216,7 +1370,17 @@ monitoring_step_register_events (void)
         indication_mask |=
             (QmiLocEventRegistrationFlag) VIOLET_MEASUREMENT_MASK;
 
-    if (raw_measurements_flag || assistance_requests_flag) {
+    if (time_sync_monitor_flag)
+        indication_mask |=
+            (QmiLocEventRegistrationFlag) VIOLET_TIME_SYNC_MASK;
+
+    if (engine_debug_flag)
+        indication_mask |=
+            (QmiLocEventRegistrationFlag) VIOLET_ENGINE_DEBUG_MASK;
+
+    if (!ctx->raw_indication_id &&
+        (raw_measurements_flag || assistance_requests_flag ||
+         time_sync_monitor_flag || engine_debug_flag)) {
         ctx->raw_indication_id = g_signal_connect (
             ctx->device, QMI_DEVICE_SIGNAL_INDICATION,
             G_CALLBACK (violet_raw_indication), ctx);
@@ -1564,51 +1728,77 @@ set_operation_mode_timed_out (void)
 }
 
 static void
-set_operation_mode_received (QmiClientLoc                           *client,
-                             QmiIndicationLocSetOperationModeOutput *output)
+set_operation_mode_complete (void)
 {
-    QmiLocIndicationStatus status;
-    g_autoptr(GError)      error = NULL;
-
-    if (!qmi_indication_loc_set_operation_mode_output_get_indication_status (output, &status, &error)) {
-        g_printerr ("error: couldn't set operation mode: %s\n", error->message);
-        operation_shutdown (FALSE);
+    if (!ctx->mode_response_ok ||
+        !ctx->mode_indication_seen)
         return;
-    }
 
-    g_print ("Successfully set operation mode\n");
-    operation_shutdown (TRUE);
+    if (ctx->mode_indication_ok)
+        g_print ("Successfully set operation mode\n");
+
+    operation_shutdown (ctx->mode_indication_ok);
 }
 
 static void
-set_operation_mode_ready (QmiClientLoc *client,
-                          GAsyncResult *res)
+set_operation_mode_received (
+    QmiClientLoc *client,
+    QmiIndicationLocSetOperationModeOutput *output)
+{
+    QmiLocIndicationStatus status;
+    g_autoptr(GError) error = NULL;
+
+    if (ctx->mode_indication_seen)
+        return;
+
+    ctx->mode_indication_seen = TRUE;
+
+    if (!qmi_indication_loc_set_operation_mode_output_get_indication_status (
+            output, &status, &error)) {
+        g_printerr ("error: couldn't set operation mode: %s\n",
+                    error ? error->message : "unknown");
+        ctx->mode_indication_ok = FALSE;
+    } else {
+        ctx->mode_indication_ok =
+            (status == QMI_LOC_INDICATION_STATUS_SUCCESS);
+
+        if (!ctx->mode_indication_ok)
+            g_printerr ("error: modem rejected operation mode: status=%u\n",
+                        (guint) status);
+    }
+
+    set_operation_mode_complete ();
+}
+
+static void
+set_operation_mode_ready (
+    QmiClientLoc *client,
+    GAsyncResult *res)
 {
     g_autoptr(QmiMessageLocSetOperationModeOutput) output = NULL;
-    g_autoptr(GError)                              error = NULL;
+    g_autoptr(GError) error = NULL;
 
-    output = qmi_client_loc_set_operation_mode_finish (client, res, &error);
-    if (!output) {
-        g_printerr ("error: operation failed: %s\n", error->message);
+    output = qmi_client_loc_set_operation_mode_finish (
+        client, res, &error);
+
+    if (!output ||
+        !qmi_message_loc_set_operation_mode_output_get_result (
+            output, &error)) {
+        g_printerr ("error: operation mode request failed: %s\n",
+                    error ? error->message : "unknown");
         operation_shutdown (FALSE);
         return;
     }
 
-    if (!qmi_message_loc_set_operation_mode_output_get_result (output, &error)) {
-        g_printerr ("error: could not set operation mode: %s\n", error->message);
-        operation_shutdown (FALSE);
-        return;
-    }
+    ctx->mode_response_ok = TRUE;
 
-    /* Wait for response asynchronously */
-    ctx->timeout_id = g_timeout_add_seconds (timeout > 0 ? timeout : DEFAULT_LOC_TIMEOUT_SECS,
-                                             (GSourceFunc) set_operation_mode_timed_out,
-                                             NULL);
+    if (!ctx->mode_indication_seen)
+        ctx->timeout_id = g_timeout_add_seconds (
+            timeout > 0 ? timeout : DEFAULT_LOC_TIMEOUT_SECS,
+            (GSourceFunc) set_operation_mode_timed_out,
+            NULL);
 
-    ctx->set_operation_mode_indication_id = g_signal_connect (ctx->client,
-                                                              "set-operation-mode",
-                                                              G_CALLBACK (set_operation_mode_received),
-                                                              NULL);
+    set_operation_mode_complete ();
 }
 
 static QmiMessageLocSetOperationModeInput *
@@ -1916,10 +2106,12 @@ diagnose_start_ready (QmiClientLoc *client,
     QmiMessageLocStartOutput *output;
     GError *error = NULL;
     gboolean ok;
+    gboolean response_received;
 
     diagnose_start_pending = FALSE;
 
     output = qmi_client_loc_start_finish (client, res, &error);
+    response_received = (output != NULL);
     ok = output &&
          qmi_message_loc_start_output_get_result (output, &error);
 
@@ -1931,7 +2123,14 @@ diagnose_start_ready (QmiClientLoc *client,
         g_printerr ("DIAG: start failed: %s\n",
                     error ? error->message : "unknown");
         g_clear_error (&error);
-        diagnose_stop ();
+
+        if (response_received) {
+            g_print ("DIAG: start rejected; no stop required\n");
+            operation_shutdown (FALSE);
+        } else {
+            g_print ("DIAG: start outcome uncertain; attempting cleanup\n");
+            diagnose_stop ();
+        }
         return;
     }
 
@@ -1967,6 +2166,23 @@ diagnose_start (void)
 
     qmi_message_loc_start_input_set_fix_recurrence_type (
         input, QMI_LOC_FIX_RECURRENCE_TYPE_REQUEST_PERIODIC_FIXES, NULL);
+
+    if (power_mode == 1) {
+        GError *error = NULL;
+
+        if (!qmi_message_loc_start_input_set_power_mode (
+                input, 1, 0, &error)) {
+            g_printerr ("DIAG: power mode setup failed: %s\n",
+                        error ? error->message : "unknown");
+            g_clear_error (&error);
+            qmi_message_loc_start_input_unref (input);
+            diagnose_start_pending = FALSE;
+            operation_shutdown (FALSE);
+            return;
+        }
+
+        g_print ("DIAG: requesting M1 full power\n");
+    }
 
     g_print ("DIAG: starting GNSS on persistent client\n");
 
@@ -2640,6 +2856,13 @@ qmicli_loc_run (QmiDevice    *device,
             operation_shutdown (FALSE);
             return;
         }
+        ctx->set_operation_mode_indication_id =
+            g_signal_connect (
+                ctx->client,
+                "set-operation-mode",
+                G_CALLBACK (set_operation_mode_received),
+                NULL);
+
         qmi_client_loc_set_operation_mode (ctx->client,
                                            input,
                                            10,

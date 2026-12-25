@@ -76,6 +76,8 @@ typedef enum { /*< since=1.22 >*/
     QMI_LOC_EVENT_REGISTRATION_FLAG_GEOFENCE_BREACH_NOTIFICATION       = 1 << 16,
     QMI_LOC_EVENT_REGISTRATION_FLAG_PEDOMETER_CONTROL                  = 1 << 17,
     QMI_LOC_EVENT_REGISTRATION_FLAG_MOTION_DATA_CONTROL                = 1 << 18,
+    QMI_LOC_EVENT_REGISTRATION_FLAG_ENGINE_DEBUG =
+        ((guint64) 1) << 49,
 } QmiLocEventRegistrationFlag;
 
 /**

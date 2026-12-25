@@ -126,7 +126,18 @@
                      "id"            : "0x13",
                      "type"          : "TLV",
                      "since"         : "1.22",
-                     "format"        : "guint32" } ],
+                     "format"        : "guint32" },
+                   { "name"          : "Power Mode",
+                     "id"            : "0x1A",
+                     "type"          : "TLV",
+                     "since"         : "1.38",
+                     "format"        : "sequence",
+                     "contents"      : [
+                         { "name"   : "Mode",
+                           "format" : "guint32" },
+                         { "name"   : "Time Between Measurements",
+                           "format" : "guint32" }
+                     ] } ],
     "output"  : [ { "common-ref" : "Operation Result" } ] },
 
   // *********************************************************************************
