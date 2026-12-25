@@ -1,3 +1,4 @@
+#include <time.h>
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 /*
  * qmicli -- Command line interface to control QMI devices
@@ -1314,6 +1315,67 @@ violet_debug_tlv (guint8 type,
     g_string_free (hex, TRUE);
 }
 
+static gint64
+violet_boottime_us (void)
+{
+    struct timespec ts;
+
+    if (clock_gettime (CLOCK_BOOTTIME, &ts) != 0)
+        return -1;
+
+    return (gint64) ts.tv_sec * G_GINT64_CONSTANT (1000000)
+           + ts.tv_nsec / 1000;
+}
+
+static guint64 violet_time_sync_count;
+static guint32 violet_time_sync_last_counter;
+static gboolean violet_time_sync_counter_valid;
+static gint64 violet_time_sync_last_counter_us;
+
+static void
+violet_time_sync_tlv (guint8 type,
+                      const guint8 *value,
+                      gsize length,
+                      gpointer user_data)
+{
+    GString *hex = g_string_sized_new (length * 2 + 1);
+    gsize i;
+
+    (void) user_data;
+
+    for (i = 0; i < length; i++)
+        g_string_append_printf (hex, "%02x", (guint) value[i]);
+
+    g_print ("TIME_SYNC_TLV: request=%" G_GUINT64_FORMAT
+             " type=0x%02x len=%" G_GSIZE_FORMAT
+             " hex=%s\n",
+             violet_time_sync_count,
+             (guint) type, length, hex->str);
+
+    g_string_free (hex, TRUE);
+
+    /*
+     * Candidate reference-counter layout.
+     * Retain raw bytes for protocol verification.
+     */
+    if (type == 0x01 && length == 4) {
+        guint32 counter = (guint32) violet_read_le (value, 4);
+        gint64 now = g_get_monotonic_time ();
+
+        g_print ("TIME_SYNC_COUNTER: candidate=%u "
+                 "repeated=%u interval_us=%" G_GINT64_FORMAT "\n",
+                 counter,
+                 (guint) (violet_time_sync_counter_valid &&
+                          counter == violet_time_sync_last_counter),
+                 violet_time_sync_counter_valid ?
+                     now - violet_time_sync_last_counter_us : 0);
+
+        violet_time_sync_last_counter = counter;
+        violet_time_sync_last_counter_us = now;
+        violet_time_sync_counter_valid = TRUE;
+    }
+}
+
 static void
 violet_raw_indication (QmiDevice *device, QmiMessage *message, gpointer user_data)
 {
@@ -1331,13 +1393,23 @@ violet_raw_indication (QmiDevice *device, QmiMessage *message, gpointer user_dat
     msg_id = qmi_message_get_message_id (message);
 
     if (time_sync_monitor_flag && msg_id == 0x002f) {
-        g_print ("TIME_SYNC_REQUEST: monotonic_us=%"
-                 G_GINT64_FORMAT " utc_us=%"
-                 G_GINT64_FORMAT "\n",
-                 g_get_monotonic_time (), g_get_real_time ());
+        violet_time_sync_count++;
+
+        g_print ("TIME_SYNC_REQUEST: request=%"
+                 G_GUINT64_FORMAT
+                 " monotonic_us=%" G_GINT64_FORMAT
+                 " boottime_us=%" G_GINT64_FORMAT
+                 " utc_us=%" G_GINT64_FORMAT
+                 " cid=%u msg=0x%04x\n",
+                 violet_time_sync_count,
+                 g_get_monotonic_time (),
+                 violet_boottime_us (),
+                 g_get_real_time (),
+                 (guint) qmi_message_get_client_id (message),
+                 (guint) msg_id);
 
         qmi_message_foreach_raw_tlv (
-            message, violet_debug_tlv, NULL);
+            message, violet_time_sync_tlv, NULL);
         return;
     }
 
